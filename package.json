@@ -1,0 +1,13 @@
+{
+  "name": "opencode-journal",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Standalone, on-demand project journals for OpenCode. No memory blocks.",
+  "type": "module",
+  "exports": "./src/index.mjs",
+  "files": ["src", "README.md", "NOTICE.md"],
+  "engines": {"node": ">=22"},
+  "scripts": {"test": "node --test", "check": "node --check src/index.mjs && node --check src/store.mjs && node --check src/search.mjs"},
+  "dependencies": {"@opencode-ai/plugin": "1.18.31"},
+  "optionalDependencies": {"@huggingface/transformers": "4.3.0"}
+}
