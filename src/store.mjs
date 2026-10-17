@@ -199,7 +199,8 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     return { ...meta, body };
   }
   async function read(id, key = projectKey) { return readRecord(id, key, 'entries'); }
-  // Task 5 threads the layer argument through journal_read and rate's knowledge branch via this read.
+  // Layer-aware read for the knowledge namespace: journal_read layer=knowledge and rate's
+  // knowledge branch resolve here, superseded records included (supersession is a search filter).
   async function readKnowledge(id, key = projectKey) { return readRecord(id, key, 'knowledge'); }
   // Shared publication for both layers: identical atomic no-replace write, different directory.
   async function publishRecord(layer, record) {
@@ -265,14 +266,17 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     }
     return { created, knowledge, path };
   }
-  async function scan({ scope = 'project', maxEntries = 2000, maxBytes = 8 * 1024 * 1024 } = {}) {
+  // Layer routes the scan target: entries/ or knowledge/. Corrupt knowledge records are
+  // counted and skipped exactly like corrupt entries, and the bounded shape is identical.
+  async function scan({ scope = 'project', layer = 'entries', maxEntries = 2000, maxBytes = 8 * 1024 * 1024 } = {}) {
     if (!['project', 'all'].includes(scope)) throw Error('INVALID_SCOPE');
+    if (layer !== 'entries' && layer !== 'knowledge') throw Error('INVALID_LAYER');
     const listed = scope === 'all' ? await directoryItems(projects, 100) : null;
     const keys = listed ? listed.items.filter(d => d.isDirectory() && ID.test(d.name)).map(d => d.name) : [projectKey];
     const entries = [];
     let bytes = 0, inspected = 0, corrupt = 0, truncated = listed?.truncated ?? false;
     outer: for (const key of keys) {
-      const dir = join(await projectPath(key), 'entries');
+      const dir = join(await projectPath(key), layer);
       try { if ((await lstat(dir)).isSymbolicLink()) { corrupt++; continue; } }
       catch (e) { if (e.code === 'ENOENT') continue; throw e; }
       const found = await directoryItems(dir, maxEntries + 1);
@@ -284,23 +288,29 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
           const size = (await lstat(join(dir, item.name))).size;
           if (bytes + size > maxBytes) { truncated = true; break outer; }
           bytes += size;
-          const entry = await read(item.name.slice(0, -3), key);
-          if (entry) entries.push(entry);
+          const record = await readRecord(item.name.slice(0, -3), key, layer);
+          if (record) entries.push(record);
         } catch { corrupt++; }
       }
     }
     return { entries, inspected, bytes, corrupt, truncated };
   }
-  async function readIndex(key, id) {
-    const dir = join(await projectPath(key), 'index');
+  // Vector sidecars live in per-layer namespaces: entry and knowledge ids are both 64-hex
+  // and would collide in one directory (design: index/ vs knowledge-index/).
+  const indexDir = layer => {
+    if (layer !== 'entries' && layer !== 'knowledge') throw Error('INVALID_LAYER');
+    return layer === 'knowledge' ? 'knowledge-index' : 'index';
+  };
+  async function readIndex(key, id, layer = 'entries') {
+    const dir = join(await projectPath(key), indexDir(layer));
     try {
       if ((await lstat(dir)).isSymbolicLink()) return null;
       const raw = await regularRead(join(dir, `${validateId(id)}.json`));
       return raw === null ? null : JSON.parse(raw);
     } catch { return null; }
   }
-  async function writeIndex(key, id, value) {
-    const dir = join(await projectPath(key), 'index');
+  async function writeIndex(key, id, value, layer = 'entries') {
+    const dir = join(await projectPath(key), indexDir(layer));
     await safeDirectory(dir);
     await publish(join(dir, `${validateId(id)}.json`), JSON.stringify(value), true);
   }
@@ -420,12 +430,10 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
       if (layer !== 'entries' && layer !== 'knowledge') throw Error('INVALID_LAYER');
       if (!Number.isInteger(score) || score < 1 || score > 5) throw Error('INVALID_SCORE');
       // Resolve the target before appending: an explicit rating is an intentional act, never a blind event.
+      // Corrupt targets propagate CORRUPT_ENTRY from either layer's read.
       if (layer === 'entries') {
         if ((await store.read(id, key)) === null) throw Error('JOURNAL_NOT_FOUND');
-      } else {
-        // Extension point: knowledge target resolution lands with the knowledge layer (readKnowledge).
-        throw Error('JOURNAL_NOT_FOUND');
-      }
+      } else if ((await store.readKnowledge(id, key)) === null) throw Error('JOURNAL_NOT_FOUND');
       await store.appendUsage(key, { t: 'rate', id, layer, score }, context);
       try {
         const { items, coverage } = await store.usageSummary(key);

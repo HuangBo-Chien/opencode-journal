@@ -256,3 +256,118 @@ test('knowledgeLayer=false omits journal_distill only; distillerAgents still val
   await assert.rejects(Plugin({}, { knowledgeLayer: 'no' }), /Invalid journal option/);
   await assert.rejects(Plugin({}, { distillerAgent: ['lead'] }), /Unknown journal option/);
 });
+
+test('journal_search and journal_read expose the knowledge layer end to end', async t => {
+  const { plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'raw fact', body: 'raw alpha history' });
+  const distilled = await call(plugin, 'journal_distill', { title: 'K', body: 'distilled alpha knowledge', sources: [write.id] });
+  const found = await call(plugin, 'journal_search', { query: 'alpha' });
+  assert.deepEqual(found.hits.map(h => [h.id, h.layer]), [[write.id, 'entries']]);
+  const knowledge = await call(plugin, 'journal_search', { query: 'alpha', layer: 'knowledge' });
+  assert.deepEqual(knowledge.hits.map(h => [h.id, h.layer, h.activeStatus]), [[distilled.id, 'knowledge', 'active']]);
+  assert.equal(knowledge.supersessionComplete, true);
+  assert.deepEqual(await call(plugin, 'journal_search', { query: 'alpha', layer: 'wiki' }), { ok: false, code: 'INVALID_LAYER' });
+  assert.deepEqual(await call(plugin, 'journal_search', { query: 'alpha', includeSuperseded: true }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  const read = await call(plugin, 'journal_read', { id: distilled.id, layer: 'knowledge' });
+  assert.equal(read.ok, true);
+  assert.equal(read.layer, 'knowledge');
+  assert.deepEqual(read.entry.sources, [write.id]);
+  assert.deepEqual(read.entry.supersedes, []);
+  assert.deepEqual(await call(plugin, 'journal_read', { id: distilled.id }), { ok: false, code: 'JOURNAL_NOT_FOUND' }); // entries namespace has no such id
+  assert.deepEqual(await call(plugin, 'journal_read', { id: write.id, layer: 'wiki' }), { ok: false, code: 'INVALID_LAYER' });
+  assert.equal((await call(plugin, 'journal_read', { id: write.id })).layer, 'entries');
+});
+
+test('journal_rate rates knowledge via the knowledge layer; corrupt and missing targets fail explicitly', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'raw', body: 'fact' });
+  const distilled = await call(plugin, 'journal_distill', { title: 'K', body: 'distilled', sources: [write.id] });
+  const rated = await call(plugin, 'journal_rate', { id: distilled.id, layer: 'knowledge', score: 5 });
+  assert.equal(rated.recorded, true);
+  assert.equal(rated.summary.layer, 'knowledge');
+  assert.equal(rated.summary.id, distilled.id);
+  const [line] = await usageLines(root, write.projectKey);
+  assert.deepEqual([line.t, line.id, line.layer, line.score], ['rate', distilled.id, 'knowledge', 5]);
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: 'f'.repeat(64), layer: 'knowledge', score: 3 }), { ok: false, code: 'JOURNAL_NOT_FOUND' });
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: distilled.id, layer: 'wiki', score: 3 }), { ok: false, code: 'INVALID_LAYER' });
+  await writeFile(join(root, 'data', 'projects', write.projectKey, 'knowledge', `${distilled.id}.md`), 'corrupt');
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: distilled.id, layer: 'knowledge', score: 3 }), { ok: false, code: 'CORRUPT_ENTRY' });
+});
+
+test('journal_status reports the knowledge scan and its coverage when the layer is enabled', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y' });
+  const empty = await call(plugin, 'journal_status');
+  assert.equal(empty.knowledgeWithinScan, 0);
+  assert.deepEqual(empty.knowledgeScan, { inspected: 0, bytes: 0, corrupt: 0, truncated: false });
+  await call(plugin, 'journal_distill', { title: 'K', body: 'd', sources: [write.id] });
+  await writeFile(join(root, 'data', 'projects', write.projectKey, 'knowledge', `${'d'.repeat(64)}.md`), 'corrupt');
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.knowledgeWithinScan, 1);
+  assert.equal(status.knowledgeScan.corrupt, 1);
+  assert.deepEqual(Object.keys(status.knowledgeScan).sort(), ['bytes', 'corrupt', 'inspected', 'truncated']);
+});
+
+test('knowledgeLayer=false omits layer args; direct execute gets INVALID_LAYER_OPTION', async t => {
+  const { plugin } = await fixture(t, { knowledgeLayer: false });
+  assert.equal('layer' in plugin.tool.journal_read.args, false);
+  assert.equal('layer' in plugin.tool.journal_search.args, false);
+  assert.equal('includeSuperseded' in plugin.tool.journal_search.args, false);
+  assert.equal('layer' in plugin.tool.journal_rate.args, false);
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y alpha' });
+  assert.deepEqual(await call(plugin, 'journal_read', { id: write.id, layer: 'entries' }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  assert.deepEqual(await call(plugin, 'journal_search', { query: 'alpha', layer: 'knowledge' }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  assert.deepEqual(await call(plugin, 'journal_search', { query: 'alpha', includeSuperseded: false }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 3, layer: 'entries' }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  assert.equal((await call(plugin, 'journal_search', { query: 'alpha' })).hits.length, 1); // the entries surface still works
+  assert.equal((await call(plugin, 'journal_read', { id: write.id })).entry.title, 'x');
+});
+
+test('knowledgeLayer=false journal_stats returns entries-layer groups only', async t => {
+  const { root, plugin } = await fixture(t, { knowledgeLayer: false });
+  const { projectKey } = await call(plugin, 'journal_status');
+  await mkdir(join(root, 'data', 'projects', projectKey), { recursive: true });
+  const id = 'a'.repeat(64);
+  await writeFile(usagePath(root, projectKey), [
+    JSON.stringify({ t: 'rate', id, layer: 'entries', score: 5, sid: 's1', ts: '2026-10-17T00:00:00.000Z' }),
+    JSON.stringify({ t: 'rate', id, layer: 'knowledge', score: 1, sid: 's1', ts: '2026-10-17T00:00:00.000Z' }),
+  ].join('\n') + '\n');
+  const stats = await call(plugin, 'journal_stats', {});
+  assert.deepEqual(stats.items.map(i => i.layer), ['entries']);
+  assert.equal(stats.items[0].ratings.avg, 5); // the knowledge rating is filtered, not folded in
+  assert.equal(stats.coverage.replayed, 2); // replay coverage stays honest
+  const control = await Plugin({ directory: root, worktree: root }, { dataDir: join(root, 'data'), semanticSearch: false });
+  assert.equal((await call(control, 'journal_stats', {})).items.length, 2); // an enabled control sees both layers
+});
+
+test('knowledgeLayer=false journal_status skips the knowledge scan and reports nulls', async t => {
+  const { root, plugin } = await fixture(t, { knowledgeLayer: false });
+  const { projectKey } = await call(plugin, 'journal_status');
+  const knowledge = join(root, 'data', 'projects', projectKey, 'knowledge');
+  await mkdir(knowledge, { recursive: true });
+  await writeFile(join(knowledge, `${'d'.repeat(64)}.md`), 'corrupt'); // a scan would count it as corrupt; nulls prove none ran
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.knowledgeWithinScan, null);
+  assert.equal(status.knowledgeScan, null);
+});
+
+test('NOTE composes from the enabled feature set with constant bytes', async t => {
+  const enabled = await fixture(t);
+  const out = { system: [] };
+  await enabled.plugin['experimental.chat.system.transform']({}, out);
+  assert.ok(out.system[0].includes('After an entry informs work, rate it via journal_rate; ratings never affect ranking.'));
+  assert.ok(out.system[0].includes('knowledge (layer=knowledge) is derived and lossy — verify against its sources for critical decisions.'));
+  const again = { system: [] };
+  await enabled.plugin['experimental.chat.system.transform']({}, again);
+  assert.equal(again.system[0], out.system[0]);
+  const knowledgeOff = await fixture(t, { knowledgeLayer: false });
+  const withoutKnowledge = { system: [] };
+  await knowledgeOff.plugin['experimental.chat.system.transform']({}, withoutKnowledge);
+  assert.ok(!withoutKnowledge.system[0].includes('layer=knowledge'));
+  assert.ok(withoutKnowledge.system[0].includes('journal_rate')); // the usage sentence is independent of the knowledge switch
+  const usageOff = await fixture(t, { usageTracking: false });
+  const withoutUsage = { system: [] };
+  await usageOff.plugin['experimental.chat.system.transform']({}, withoutUsage);
+  assert.ok(!withoutUsage.system[0].includes('journal_rate'));
+  assert.ok(withoutUsage.system[0].includes('layer=knowledge'));
+});

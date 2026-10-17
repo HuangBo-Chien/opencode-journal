@@ -234,3 +234,42 @@ test('entries written in the pre-refactor base format still retry idempotently',
   assert.equal(retry.entry.id, id);
   assert.equal((await listed(store)).length, 0); // the retry published nothing to the knowledge layer
 });
+
+test('scan routes by layer with the same bounded shape', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 's');
+  const saved = await store.distill({ title: 'K', body: 'knowledge body', sources: [source.entry.id] }, context);
+  await writeEntry(store, 'another');
+  const entriesScan = await store.scan();
+  const knowledgeScan = await store.scan({ layer: 'knowledge' });
+  assert.deepEqual(Object.keys(knowledgeScan).sort(), ['bytes', 'corrupt', 'entries', 'inspected', 'truncated']);
+  assert.equal(entriesScan.entries.length, 2); // the entries layer never sees knowledge records
+  assert.equal(knowledgeScan.entries.length, 1);
+  assert.equal(knowledgeScan.entries[0].id, saved.knowledge.id);
+  assert.deepEqual(knowledgeScan.entries[0].supersedes, []);
+  await assert.rejects(store.scan({ layer: 'wiki' }), /INVALID_LAYER/);
+  const truncated = await store.scan({ layer: 'knowledge', maxEntries: 0 });
+  assert.equal(truncated.entries.length, 0);
+  assert.equal(truncated.truncated, true);
+});
+
+test('corrupt knowledge records are counted and skipped by the knowledge scan', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 's');
+  await store.distill({ title: 'K', body: 'b', sources: [source.entry.id] }, context);
+  await writeFile(join(knowledgeDir(store), `${'d'.repeat(64)}.md`), 'corrupt');
+  const scan = await store.scan({ layer: 'knowledge' });
+  assert.equal(scan.entries.length, 1);
+  assert.equal(scan.corrupt, 1);
+});
+
+test('sidecar namespaces are separate per layer', async t => {
+  const { store } = await fixture(t);
+  const id = 'a'.repeat(64);
+  await store.writeIndex(store.projectKey, id, { v: 'entries' });
+  await store.writeIndex(store.projectKey, id, { v: 'knowledge' }, 'knowledge');
+  assert.equal((await store.readIndex(store.projectKey, id)).v, 'entries');
+  assert.equal((await store.readIndex(store.projectKey, id, 'knowledge')).v, 'knowledge');
+  assert.equal(await store.readIndex(store.projectKey, 'b'.repeat(64), 'knowledge'), null);
+  await assert.rejects(store.writeIndex(store.projectKey, id, {}, 'wiki'), /INVALID_LAYER/);
+});

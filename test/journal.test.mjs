@@ -185,3 +185,22 @@ test('cross-project search records each hit under its target project, not the ca
   assert.deepEqual((await usageLinesOf(store)).map(l => l.id), [mine.entry.id]); // caller's log: only its own entry
   assert.deepEqual((await usageLinesOf(other)).map(l => l.id), [theirs.entry.id]);
 });
+
+test('hybrid-mode search records hits in usage.jsonl', async t => {
+  const { store } = await fixture(t);
+  await store.write(entry, context);
+  const search = createSearch({ store, provider: { space: 'hybrid-hits-v1', async embed() { return [1, 0]; } } });
+  const found = await search.search({ query: '任務修復' }, context);
+  assert.equal(found.mode, 'hybrid');
+  const [line] = await usageLinesOf(store);
+  assert.deepEqual([line.t, line.id, line.layer, line.q, line.sid], ['hit', found.hits[0].id, 'entries', true, 'session-a']);
+});
+
+test('offset-beyond-end and zero-hit queries record nothing', async t => {
+  const { store } = await fixture(t);
+  await store.write(entry, context);
+  const search = createSearch({ store, semanticSearch: false });
+  assert.deepEqual((await search.search({ query: '任務修復', offset: 2000 }, context)).hits, []);
+  assert.deepEqual((await search.search({ query: '完全不存在' }, context)).hits, []);
+  assert.equal(await readFile(join(store.projectDir, 'usage.jsonl'), 'utf8').catch(e => e.code), 'ENOENT');
+});
