@@ -73,9 +73,13 @@ function parseUsageLine(line) {
   try {
     const value = JSON.parse(line);
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-    if (value.t !== 'hit' && value.t !== 'rate') return null;
     if (typeof value.id !== 'string' || !ID.test(value.id)) return null;
     if (value.layer !== 'entries' && value.layer !== 'knowledge') return null;
+    if (value.t === 'hit') {
+      if (value.q !== true) return null;
+    } else if (value.t === 'rate') {
+      if (!Number.isInteger(value.score) || value.score < 1 || value.score > 5) return null;
+    } else return null;
     return value;
   } catch { return null; }
 }
@@ -97,6 +101,7 @@ async function rotateUsage(dir) {
     const target = join(dir, `usage.${n}.jsonl`);
     try {
       const claim = await open(target, 'wx', 0o600);
+      // A crash between claim and rename leaves an empty usage.<n>.jsonl: a skipped slot, harmless per best-effort semantics.
       await claim.close();
     } catch (e) {
       if (e.code === 'EEXIST') continue; // slot taken
@@ -236,8 +241,8 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     try { if ((await lstat(file)).isSymbolicLink()) throw Error('SYMLINK_DIRECTORY'); }
     catch (e) { if (e.code !== 'ENOENT') throw e; }
     await appendFile(file, `${JSON.stringify(record)}\n`, { flag: 'a', mode: 0o600 });
-    try { if ((await lstat(file)).size > MAX_USAGE_BYTES) await rotateUsage(dir); }
-    catch (e) { if (e.code !== 'ENOENT') throw e; } // a concurrent rotation already archived the log
+    // Rotation is best-effort housekeeping: never fail the call once the event is durably appended (decision 11).
+    try { if ((await lstat(file)).size > MAX_USAGE_BYTES) await rotateUsage(dir); } catch {}
     return record;
   }
   // Events are returned in append order (oldest→newest) so consumers fold last-wins in one pass.

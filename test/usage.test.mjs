@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, mkdir, readFile, writeFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, readFile, writeFile, readdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createStore } from '../src/store.mjs';
@@ -25,8 +25,10 @@ const rate = (over = {}) => JSON.stringify({ t: 'rate', id: ID_A, layer: 'entrie
 const seed = (store, name, lines) => writeFile(join(store.projectDir, name), lines.join('\n') + '\n');
 const seeded = (store, name) => readFile(join(store.projectDir, name), 'utf8');
 const fillerLog = () => {
-  const cost = Buffer.byteLength(rate({ sid: 'filler' })) + 1;
-  return Array.from({ length: Math.floor((MEGABYTE - 100) / cost) }, (_, i) => rate({ sid: `filler-${i}` })).join('\n') + '\n';
+  const line = i => rate({ sid: `filler-${String(i).padStart(4, '0')}` });
+  const cost = Buffer.byteLength(line(0)) + 1; // fixed-width sids keep every generated line at exactly this cost
+  // over-full on purpose: any single append must push past 1 MB and force rotation
+  return Array.from({ length: Math.floor((MEGABYTE + 100) / cost) }, (_, i) => line(i)).join('\n') + '\n';
 };
 
 test('appendUsage validates events, stamps context metadata and appends JSONL', async t => {
@@ -157,6 +159,45 @@ test('rotation archives oversized logs without losing, duplicating or overwritin
   assert.equal(second.events[0].sid, 'gen1');
   assert.deepEqual(second.events.at(-1), { t: 'rate', id: ID_C, layer: 'entries', score: 4, sid: 's2', agent: 'general', ts: second.events.at(-1).ts });
   assert.equal(second.events.filter(e => e.id === ID_C).length, 2);
+});
+
+test('lines failing writer validation are corrupt bytes, never events', async t => {
+  const { store } = await fixture(t);
+  await seed(store, 'usage.jsonl', [
+    hit(),
+    JSON.stringify({ t: 'rate', id: ID_A, layer: 'entries', sid: 's1', ts: T1 }),
+    JSON.stringify({ t: 'hit', id: ID_A, layer: 'entries', sid: 's1', ts: T1 }),
+    JSON.stringify({ t: 'hit', id: ID_A, layer: 'entries', q: false, sid: 's1', ts: T1 }),
+    rate({ sid: 's2', score: 6 }),
+    rate({ sid: 's2', score: 2.5 }),
+  ]);
+  const { events, coverage } = await store.readUsage(store.projectKey);
+  assert.equal(events.length, 1);
+  assert.deepEqual(coverage, { replayed: 1, truncated: false, filesConsidered: 1 });
+  const item = (await store.usageSummary(store.projectKey)).items.find(i => i.id === ID_A);
+  assert.equal(item.hits, 1);
+  assert.deepEqual(item.ratings, { count: 0, avg: null, last: null });
+});
+
+test('rotation boundary is strict: exactly 1 MB stays, one more append rotates', async t => {
+  const { store } = await fixture(t);
+  const appendLine = JSON.stringify({ t: 'hit', id: ID_A, layer: 'entries', q: true, sid: 's1', ts: T1 });
+  const target = MEGABYTE - Buffer.byteLength(appendLine) - 1; // seed leaves room for exactly one appended line
+  const filler = i => rate({ sid: `f${String(i).padStart(4, '0')}` });
+  const cost = Buffer.byteLength(filler(0)) + 1;
+  const base = Buffer.byteLength(hit({ sid: '' }));
+  const count = Math.floor((target - base - 2) / cost); // keep enough remainder for a non-empty pad line
+  const pad = hit({ sid: 'p'.repeat(target - count * cost - 1 - base) });
+  const content = Array.from({ length: count }, (_, i) => filler(i)).join('\n') + '\n' + pad + '\n';
+  assert.equal(Buffer.byteLength(content), target);
+  await writeFile(join(store.projectDir, 'usage.jsonl'), content);
+  await store.appendUsage(store.projectKey, { t: 'hit', id: ID_A, layer: 'entries', q: true }, { sessionID: 's1' });
+  assert.equal((await stat(join(store.projectDir, 'usage.jsonl'))).size, MEGABYTE);
+  assert.deepEqual((await readdir(store.projectDir)).filter(n => /^usage\.\d+\.jsonl$/.test(n)), []);
+  await store.appendUsage(store.projectKey, { t: 'hit', id: ID_B, layer: 'entries', q: true }, { sessionID: 's1' });
+  assert.ok((await readdir(store.projectDir)).includes('usage.1.jsonl'));
+  const replay = await store.readUsage(store.projectKey);
+  assert.deepEqual(replay.events.filter(e => e.sid === 's1').map(e => e.id).sort(), [ID_A, ID_B]);
 });
 
 test('aggregation identity is (layer, id) and items follow the decision-6 ordering', async t => {
