@@ -100,6 +100,7 @@ test('journal_rate records host context; any agent may rate; opinions are last-w
   assert.equal(update.summary.ratings.avg, 3.5);
   assert.equal(update.summary.ratings.last.score, 5);
   assert.equal(update.summary.ratings.last.agent, 'researcher');
+  assert.equal((await call(plugin, 'journal_rate', { id: write.id, score: 1 })).recorded, true); // score lower bound accepted
 });
 
 test('journal_rate fails explicitly for missing, corrupt or invalid targets without recording', async t => {
@@ -112,6 +113,7 @@ test('journal_rate fails explicitly for missing, corrupt or invalid targets with
   assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 9 }), { ok: false, code: 'INVALID_SCORE' });
   assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 2.5 }), { ok: false, code: 'INVALID_SCORE' });
   assert.deepEqual(await call(plugin, 'journal_rate', { id: 'not-hex', score: 3 }), { ok: false, code: 'INVALID_ID' });
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 3, projectKey: 'not-hex' }), { ok: false, code: 'INVALID_PROJECT' });
   assert.equal(await readFile(usagePath(root, write.projectKey), 'utf8').catch(e => e.code), 'ENOENT'); // nothing appended
   await writeFile(join(root, 'data', 'projects', write.projectKey, 'entries', `${write.id}.md`), 'corrupt');
   assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 3 }), { ok: false, code: 'CORRUPT_ENTRY' });
@@ -153,6 +155,8 @@ test('journal_stats slices top, reports replay coverage and decision-6 ordering'
   const sliced = await call(plugin, 'journal_stats', { top: 2 });
   assert.equal(sliced.top, 2);
   assert.deepEqual(sliced.items.map(i => i.id), [ID_A, ID_B]);
+  assert.equal((await call(plugin, 'journal_stats', { top: 1 })).items.length, 1); // top bounds accepted
+  assert.equal((await call(plugin, 'journal_stats', { top: 50 })).items.length, 3);
   for (const top of [0, 51, 1.5]) assert.deepEqual(await call(plugin, 'journal_stats', { top }), { ok: false, code: 'INVALID_PAGINATION' });
 });
 

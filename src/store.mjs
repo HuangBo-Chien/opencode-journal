@@ -325,7 +325,9 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     return { items, coverage };
   }
   // rate routes its sibling calls through the store object itself so each step stays
-  // individually replaceable in tests (t.mock.method(store, 'usageSummary', ...)).
+  // individually replaceable in tests (t.mock.method(store, 'usageSummary', ...));
+  // closure-internal callers bypass property mocks (write → closure read, usageSummary →
+  // closure readUsage), so only rate's siblings route through the object.
   const store = {
     projectKey, projectDir, dataDir: root, write, read, scan, readIndex, writeIndex, appendUsage, readUsage, usageSummary,
     rate: async (key, id, layer, score, context = {}) => {
@@ -341,9 +343,14 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
       await store.appendUsage(key, { t: 'rate', id, layer, score }, context);
       try {
         const { items, coverage } = await store.usageSummary(key);
-        return { recorded: true, summary: items.find(item => item.layer === layer && item.id === id) ?? null, coverage };
+        const summary = items.find(item => item.layer === layer && item.id === id) ?? null;
+        // A durably appended event can still be invisible to replay (e.g. a crash-truncated tail
+        // glues onto the next append): any null summary carries summaryUnavailable, never a silent absence.
+        if (summary === null) return { recorded: true, summary: null, summaryUnavailable: true, coverage };
+        return { recorded: true, summary, coverage };
       } catch {
-        // Decision 11: the durable append alone defines success; a summary failure must not invite retries.
+        // Decision 11: the swallow is intentionally total — any post-append summary-completion
+        // failure degrades to summaryUnavailable; the durable append alone defines success.
         return { recorded: true, summary: null, summaryUnavailable: true };
       }
     },

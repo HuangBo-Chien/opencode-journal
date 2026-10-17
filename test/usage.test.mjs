@@ -276,3 +276,15 @@ test('rate success is the append alone: a summary failure still reports recorded
   await assert.rejects(store.rate(store.projectKey, entry.id, 'entries', 5), /DISK_FULL/); // append failure propagates
   assert.equal((await seeded(store, 'usage.jsonl')).trim().split('\n').length, 1); // nothing new recorded
 });
+
+test('a crash-truncated usage tail still records the event and reports the summary unavailable', async t => {
+  const { store } = await fixture(t);
+  const { entry } = await store.write({ title: 't', body: 'b' }, { agent: 'lead', sessionID: 's1' });
+  await writeFile(join(store.projectDir, 'usage.jsonl'), hit({ sid: 'crashed' })); // no trailing newline: a crash lost it
+  const result = await store.rate(store.projectKey, entry.id, 'entries', 3, { agent: 'lead', sessionID: 's1' });
+  assert.deepEqual(result, { recorded: true, summary: null, summaryUnavailable: true, coverage: { replayed: 0, truncated: false, filesConsidered: 1 } });
+  const raw = await seeded(store, 'usage.jsonl');
+  assert.ok(raw.includes('"score":3')); // the new event bytes are durably on disk...
+  assert.ok(raw.endsWith('\n'));
+  assert.equal(raw.split('\n').filter(Boolean).length, 1); // ...glued to the truncated line, hence invisible to replay
+});
