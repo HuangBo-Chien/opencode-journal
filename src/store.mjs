@@ -23,19 +23,46 @@ function strings(value, name, count = 32, length = 512) {
   if (!Array.isArray(value) || value.length > count) throw Error(`INVALID_${name}`);
   return [...new Set(value.map(v => redact(text(v, name, length))))];
 }
+const contentFields = input => ({
+  title: redact(text(input.title, 'TITLE', 512)),
+  body: redact(text(input.body, 'BODY', 16000)),
+  tags: strings(input.tags, 'TAGS', 16, 128),
+  files: strings(input.files, 'FILES'),
+});
 export function validateInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('INVALID_INPUT');
-  return {
-    title: redact(text(input.title, 'TITLE', 512)),
-    body: redact(text(input.body, 'BODY', 16000)),
-    tags: strings(input.tags, 'TAGS', 16, 128),
-    files: strings(input.files, 'FILES'),
-    artifacts: strings(input.artifacts, 'ARTIFACTS'),
-  };
+  return { ...contentFields(input), artifacts: strings(input.artifacts, 'ARTIFACTS') };
+}
+// Knowledge records share entry content validation but carry no artifacts.
+function knowledgeContent(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('INVALID_INPUT');
+  return contentFields(input);
 }
 function validateId(id, name = 'ID') {
   if (typeof id !== 'string' || !ID.test(id)) throw Error(`INVALID_${name}`);
   return id;
+}
+// Reference arrays are set-like: counts are checked before dedup, then values are
+// deduplicated and sorted so storage, digests and retry comparisons are order-insensitive.
+function normalizeReferences(value, name, max, required) {
+  if (value === undefined) {
+    if (required) throw Error(`INVALID_${name}`);
+    return [];
+  }
+  if (!Array.isArray(value) || (required && value.length === 0) || value.length > max) throw Error(`INVALID_${name}`);
+  return [...new Set(value.map(v => validateId(v, name)))].sort();
+}
+// On-disk knowledge references with a bad shape mean a corrupt record.
+function storedReferences(meta) {
+  try {
+    return {
+      sources: normalizeReferences(meta.sources, 'SOURCES', 32, true),
+      supersedes: normalizeReferences(meta.supersedes, 'SUPERSEDES', 8, false),
+    };
+  } catch (e) {
+    if (e.message === 'INVALID_SOURCES' || e.message === 'INVALID_SUPERSEDES') throw Error('CORRUPT_ENTRY');
+    throw e;
+  }
 }
 async function regularRead(file, max = MAX_FILE_BYTES) {
   try {
@@ -140,20 +167,40 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     }
     return dir;
   }
-  async function read(id, key = projectKey) {
+  // Layer-aware record core: entries and knowledge share the frontmatter+body format;
+  // knowledge adds sources/supersedes validation and carries no artifacts.
+  async function readRecord(id, key, layer) {
     validateId(id);
+    if (layer !== 'entries' && layer !== 'knowledge') throw Error('INVALID_LAYER');
     const dir = await projectPath(key);
-    try { if ((await lstat(join(dir, 'entries'))).isSymbolicLink()) throw Error('SYMLINK_DIRECTORY'); }
+    try { if ((await lstat(join(dir, layer))).isSymbolicLink()) throw Error('SYMLINK_DIRECTORY'); }
     catch (e) { if (e.code === 'ENOENT') return null; throw e; }
-    const raw = await regularRead(join(dir, 'entries', `${id}.md`));
+    const raw = await regularRead(join(dir, layer, `${id}.md`));
     if (raw === null) return null;
     const end = raw.indexOf('\n---\n', 4);
     if (!raw.startsWith('---\n') || end < 0) throw Error('CORRUPT_ENTRY');
     const meta = JSON.parse(raw.slice(4, end));
     const body = raw.slice(end + 5);
     if (meta.version !== 1 || meta.id !== id || meta.projectKey !== key || !Number.isFinite(Date.parse(meta.createdAt))) throw Error('CORRUPT_ENTRY');
+    if (layer === 'knowledge') {
+      const { sources, supersedes, ...rest } = meta;
+      knowledgeContent({ ...rest, body });
+      return { ...rest, body, ...storedReferences(meta) };
+    }
     validateInput({ ...meta, body });
     return { ...meta, body };
+  }
+  async function read(id, key = projectKey) { return readRecord(id, key, 'entries'); }
+  // Task 5 threads the layer argument through journal_read and rate's knowledge branch via this read.
+  async function readKnowledge(id, key = projectKey) { return readRecord(id, key, 'knowledge'); }
+  // Shared publication for both layers: identical atomic no-replace write, different directory.
+  async function publishRecord(layer, record) {
+    const { body, ...meta } = record;
+    await safeDirectory(projects);
+    await safeDirectory(await projectPath(projectKey));
+    await safeDirectory(join(projectDir, layer));
+    const path = join(projectDir, layer, `${record.id}.md`);
+    return { created: await publish(path, `---\n${JSON.stringify(meta, null, 2)}\n---\n${body}`), path };
   }
   async function write(input, context = {}) {
     const content = validateInput(input);
@@ -164,12 +211,7 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     const key = input.idempotencyKey === undefined ? randomUUID() : text(input.idempotencyKey, 'IDEMPOTENCY_KEY', 256);
     const id = hash(JSON.stringify([projectKey, sessionId, key]));
     const entry = { version: 1, id, createdAt: new Date().toISOString(), ...payload, contentDigest };
-    const { body, ...meta } = entry;
-    await safeDirectory(projects);
-    await safeDirectory(await projectPath(projectKey));
-    await safeDirectory(join(projectDir, 'entries'));
-    const path = join(projectDir, 'entries', `${id}.md`);
-    const created = await publish(path, `---\n${JSON.stringify(meta, null, 2)}\n---\n${body}`);
+    const { created, path } = await publishRecord('entries', entry);
     if (!created) {
       const existing = await read(id);
       const { title, body: oldBody, tags, files, artifacts, projectKey: pk, sessionId: sid, agent: a } = existing;
@@ -178,6 +220,41 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
       return { created, entry: existing, path };
     }
     return { created, entry, path };
+  }
+  // Knowledge write path. Sources are fully validated (shape then resolution) before any
+  // supersedes check, and all reference validation completes before any directory creation
+  // or publication — a failed distill leaves zero new files. References resolve strictly
+  // within the current project: sources to raw entries, supersedes to knowledge records.
+  async function distill(input, context = {}) {
+    const content = knowledgeContent(input);
+    const sources = normalizeReferences(input.sources, 'SOURCES', 32, true);
+    for (const id of sources) {
+      let resolved = null;
+      try { resolved = await read(id); } catch { resolved = null; }
+      if (resolved === null) throw Error('INVALID_SOURCES');
+    }
+    const supersedes = normalizeReferences(input.supersedes, 'SUPERSEDES', 8, false);
+    for (const id of supersedes) {
+      let resolved = null;
+      try { resolved = await readKnowledge(id); } catch { resolved = null; }
+      if (resolved === null) throw Error('INVALID_SUPERSEDES');
+    }
+    const sessionId = typeof context.sessionID === 'string' ? context.sessionID : null;
+    const agent = typeof context.agent === 'string' ? context.agent : null;
+    const payload = { ...content, sources, supersedes, projectKey, sessionId, agent };
+    const contentDigest = hash(JSON.stringify(payload));
+    const key = input.idempotencyKey === undefined ? randomUUID() : text(input.idempotencyKey, 'IDEMPOTENCY_KEY', 256);
+    const id = hash(JSON.stringify([projectKey, sessionId, key]));
+    const knowledge = { version: 1, id, createdAt: new Date().toISOString(), ...payload, contentDigest };
+    const { created, path } = await publishRecord('knowledge', knowledge);
+    if (!created) {
+      const existing = await readKnowledge(id);
+      const { title, body: oldBody, tags, files, sources: src, supersedes: sup, projectKey: pk, sessionId: sid, agent: a } = existing;
+      const actual = hash(JSON.stringify({ title, body: oldBody, tags, files, sources: src, supersedes: sup, projectKey: pk, sessionId: sid, agent: a }));
+      if (actual !== contentDigest) throw Error('IDEMPOTENCY_CONFLICT');
+      return { created, knowledge: existing, path };
+    }
+    return { created, knowledge, path };
   }
   async function scan({ scope = 'project', maxEntries = 2000, maxBytes = 8 * 1024 * 1024 } = {}) {
     if (!['project', 'all'].includes(scope)) throw Error('INVALID_SCOPE');
@@ -329,7 +406,7 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
   // closure-internal callers bypass property mocks (write → closure read, usageSummary →
   // closure readUsage), so only rate's siblings route through the object.
   const store = {
-    projectKey, projectDir, dataDir: root, write, read, scan, readIndex, writeIndex, appendUsage, readUsage, usageSummary,
+    projectKey, projectDir, dataDir: root, write, read, readKnowledge, distill, scan, readIndex, writeIndex, appendUsage, readUsage, usageSummary,
     rate: async (key, id, layer, score, context = {}) => {
       if (layer !== 'entries' && layer !== 'knowledge') throw Error('INVALID_LAYER');
       if (!Number.isInteger(score) || score < 1 || score > 5) throw Error('INVALID_SCORE');

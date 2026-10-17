@@ -1,0 +1,160 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, readFile, writeFile, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createStore } from '../src/store.mjs';
+
+async function fixture(t, projectId = 'knowledge-test') {
+  const root = await mkdtemp(join(tmpdir(), 'opencode-journal-knowledge-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return { root, store: await createStore({ dataDir: root, directory: root, projectId }) };
+}
+const context = { agent: 'lead', sessionID: 'session-k' };
+const knowledgeDir = store => join(store.projectDir, 'knowledge');
+// A failed distill may leave no knowledge directory at all; ENOENT reads as an empty listing.
+const listed = async store => readdir(knowledgeDir(store)).catch(e => { if (e.code !== 'ENOENT') throw e; return []; });
+const writeEntry = (store, title) => store.write({ title, body: `raw ${title}` }, context);
+
+test('distill stores sorted, deduplicated references in the knowledge namespace', async t => {
+  const { store } = await fixture(t);
+  const first = await writeEntry(store, 'first');
+  const second = await writeEntry(store, 'second');
+  const saved = await store.distill({
+    title: 'curated decision', body: 'consolidated from two entries', tags: ['knowledge'], files: ['docs/decisions.md'],
+    sources: [second.entry.id, first.entry.id, first.entry.id], // unsorted with a duplicate
+  }, context);
+  assert.equal(saved.created, true);
+  assert.equal(saved.path, join(knowledgeDir(store), `${saved.knowledge.id}.md`));
+  const raw = await readFile(saved.path, 'utf8');
+  assert.match(raw, /^---\n\{/);
+  const meta = JSON.parse(raw.slice(4, raw.indexOf('\n---\n', 4)));
+  const sorted = [first.entry.id, second.entry.id].sort();
+  assert.deepEqual(
+    [meta.version, meta.id, meta.projectKey, Number.isFinite(Date.parse(meta.createdAt))],
+    [1, saved.knowledge.id, store.projectKey, true]);
+  assert.equal(meta.title, 'curated decision');
+  assert.deepEqual(meta.tags, ['knowledge']);
+  assert.deepEqual(meta.files, ['docs/decisions.md']);
+  assert.deepEqual(meta.sources, sorted);
+  assert.deepEqual(meta.supersedes, []); // defaults to empty
+  assert.equal('artifacts' in meta, false); // knowledge carries no artifacts field
+  assert.match(meta.contentDigest, /^[a-f0-9]{64}$/);
+  const loaded = await store.readKnowledge(saved.knowledge.id);
+  assert.deepEqual([loaded.sources, loaded.supersedes], [sorted, []]);
+  assert.equal('artifacts' in loaded, false);
+  assert.equal(loaded.body, 'consolidated from two entries');
+});
+
+test('sources must resolve to valid raw entries; every failure writes nothing', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 'source');
+  const existing = await store.distill({ title: 'k', body: 'b', sources: [source.entry.id] }, context);
+  const before = await listed(store);
+  for (const sources of [
+    [],                                                    // empty
+    undefined,                                             // required
+    'not-an-array',
+    ['not-hex'],
+    ['f'.repeat(64)],                                      // no such raw entry
+    [existing.knowledge.id],                               // wrong layer: knowledge is not a raw entry
+    Array.from({ length: 33 }, () => source.entry.id),     // >32 rejected before dedup
+  ]) {
+    await assert.rejects(store.distill({ title: 'k', body: 'b', sources }, context), /INVALID_SOURCES/);
+    assert.deepEqual(await listed(store), before);
+  }
+  await writeFile(join(store.projectDir, 'entries', `${source.entry.id}.md`), 'corrupt');
+  await assert.rejects(store.distill({ title: 'k', body: 'b', sources: [source.entry.id] }, context), /INVALID_SOURCES/);
+  assert.deepEqual(await listed(store), before); // a corrupt source fails validation without publication
+});
+
+test('supersedes must resolve to valid knowledge records; failures write nothing', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 'source');
+  const target = await store.distill({ title: 'K1', body: 'b', sources: [source.entry.id] }, context);
+  const before = await listed(store);
+  for (const supersedes of [
+    'not-an-array',
+    ['not-hex'],
+    ['f'.repeat(64)],                                      // no such knowledge record
+    [source.entry.id],                                     // wrong layer: an entry id is not knowledge
+    Array.from({ length: 9 }, () => target.knowledge.id),  // >8 rejected before dedup
+  ]) {
+    await assert.rejects(store.distill({ title: 'K2', body: 'b', sources: [source.entry.id], supersedes }, context), /INVALID_SUPERSEDES/);
+    assert.deepEqual(await listed(store), before);
+  }
+  await writeFile(join(knowledgeDir(store), `${target.knowledge.id}.md`), 'corrupt');
+  await assert.rejects(store.distill({ title: 'K2', body: 'b', sources: [source.entry.id], supersedes: [target.knowledge.id] }, context), /INVALID_SUPERSEDES/);
+  assert.deepEqual(await listed(store), before);
+});
+
+test('sources validation precedes supersedes validation when both are invalid', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 's');
+  await assert.rejects(store.distill(
+    { title: 'k', body: 'b', sources: ['f'.repeat(64)], supersedes: ['f'.repeat(64)] }, context), /INVALID_SOURCES/);
+  assert.deepEqual(await listed(store), []);
+});
+
+test('distill validates content like entry writes', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 's');
+  await assert.rejects(store.distill({ body: 'b', sources: [source.entry.id] }, context), /INVALID_TITLE/);
+  await assert.rejects(store.distill({ title: 't', sources: [source.entry.id] }, context), /INVALID_BODY/);
+  await assert.rejects(store.distill({ title: 't', body: 'b', tags: Array.from({ length: 17 }, (_, i) => `t${i}`), sources: [source.entry.id] }, context), /INVALID_TAGS/);
+  await assert.rejects(store.distill({ title: 't', body: 'b', sources: [source.entry.id], idempotencyKey: 'x'.repeat(257) }, context), /IDEMPOTENCY_KEY/);
+  assert.deepEqual(await listed(store), []);
+});
+
+test('reference-aware idempotency: normalized retries match, changed references conflict', async t => {
+  const { store } = await fixture(t);
+  const one = await writeEntry(store, 'one');
+  const two = await writeEntry(store, 'two');
+  const first = await store.distill({ title: 'v1', body: 'b', sources: [one.entry.id], idempotencyKey: 'distill-1' }, context);
+  const retry = await store.distill({ title: 'v1', body: 'b', sources: [one.entry.id, one.entry.id], idempotencyKey: 'distill-1' }, context);
+  assert.equal(retry.created, false); // reordered+duplicated references are the same normalized set
+  assert.equal(retry.knowledge.id, first.knowledge.id);
+  assert.equal((await listed(store)).length, 1);
+  await assert.rejects(store.distill({ title: 'v1', body: 'b', sources: [one.entry.id, two.entry.id], idempotencyKey: 'distill-1' }, context), /IDEMPOTENCY_CONFLICT/);
+  await assert.rejects(store.distill({ title: 'changed', body: 'b', sources: [one.entry.id], idempotencyKey: 'distill-1' }, context), /IDEMPOTENCY_CONFLICT/);
+  const superseded = await store.distill({ title: 'v2', body: 'b', sources: [two.entry.id], idempotencyKey: 'distill-2' }, context);
+  const withSupersede = await store.distill({ title: 'v3', body: 'b', sources: [two.entry.id], supersedes: [superseded.knowledge.id], idempotencyKey: 'distill-3' }, context);
+  assert.deepEqual(withSupersede.knowledge.supersedes, [superseded.knowledge.id]);
+  await assert.rejects(store.distill({ title: 'v3', body: 'b', sources: [two.entry.id], idempotencyKey: 'distill-3' }, context), /IDEMPOTENCY_CONFLICT/); // same content, different supersedes
+  assert.equal((await listed(store)).length, 3);
+});
+
+test('superseded knowledge stays immutable and readable', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 's');
+  const a = await store.distill({ title: 'A', body: 'b', sources: [source.entry.id], idempotencyKey: 'a' }, context);
+  const bytes = await readFile(a.path);
+  const b = await store.distill({ title: 'B', body: 'b', sources: [source.entry.id], supersedes: [a.knowledge.id], idempotencyKey: 'b' }, context);
+  assert.deepEqual(b.knowledge.supersedes, [a.knowledge.id]);
+  const stillA = await store.readKnowledge(a.knowledge.id);
+  assert.equal(stillA.title, 'A');
+  assert.deepEqual(stillA.supersedes, []);
+  assert.deepEqual(await readFile(a.path), bytes); // superseding never rewrites the target
+});
+
+test('knowledge is project-scoped: cross-project sources and reads fail or stay isolated', async t => {
+  const { root, store } = await fixture(t);
+  const other = await createStore({ dataDir: root, directory: root, projectId: 'other-knowledge' });
+  const mine = await writeEntry(store, 'mine');
+  const theirs = await other.write({ title: 'theirs', body: 'b' }, context);
+  await assert.rejects(store.distill({ title: 'k', body: 'b', sources: [theirs.entry.id] }, context), /INVALID_SOURCES/);
+  const saved = await store.distill({ title: 'k', body: 'b', sources: [mine.entry.id] }, context);
+  assert.equal(await other.readKnowledge(saved.knowledge.id), null);
+  assert.equal(await store.readKnowledge(saved.knowledge.id, other.projectKey), null); // not in the other project's namespace
+  assert.equal((await other.readKnowledge(saved.knowledge.id, store.projectKey)).id, saved.knowledge.id); // explicit cross-project read works
+});
+
+test('readKnowledge resolves ids strictly and reports corrupt records explicitly', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 's');
+  const saved = await store.distill({ title: 'k', body: 'b', sources: [source.entry.id] }, context);
+  assert.equal(await store.readKnowledge('f'.repeat(64)), null);
+  await assert.rejects(store.readKnowledge('../../secret'), /INVALID_ID/);
+  await writeFile(saved.path, 'invalid markdown');
+  await assert.rejects(store.readKnowledge(saved.knowledge.id), /CORRUPT_ENTRY/);
+});

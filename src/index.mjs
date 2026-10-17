@@ -16,15 +16,17 @@ const note = ({ usageTracking }) => `<journal_instructions>\n${NOTE_BODY}${usage
 
 function options(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('Invalid journal options');
-  const allowed = ['enabled', 'dataDir', 'projectId', 'semanticSearch', 'usageTracking', 'writerAgents'];
+  const allowed = ['enabled', 'dataDir', 'projectId', 'semanticSearch', 'usageTracking', 'knowledgeLayer', 'writerAgents', 'distillerAgents'];
   for (const key of Object.keys(input)) if (!allowed.includes(key)) throw Error(`Unknown journal option: ${key}`);
-  for (const key of ['enabled', 'semanticSearch', 'usageTracking']) if (input[key] !== undefined && typeof input[key] !== 'boolean') throw Error(`Invalid journal option: ${key}`);
+  for (const key of ['enabled', 'semanticSearch', 'usageTracking', 'knowledgeLayer']) if (input[key] !== undefined && typeof input[key] !== 'boolean') throw Error(`Invalid journal option: ${key}`);
   for (const key of ['dataDir', 'projectId']) if (input[key] !== undefined && (typeof input[key] !== 'string' || !input[key].trim())) throw Error(`Invalid journal option: ${key}`);
   const writerAgents = input.writerAgents ?? ['lead', 'build'];
   if (!Array.isArray(writerAgents) || writerAgents.some(a => typeof a !== 'string' || !a.trim()) || writerAgents.length > 32) throw Error('Invalid writerAgents');
-  return { enabled: true, semanticSearch: true, usageTracking: true, dataDir: DEFAULT_DATA_DIR, ...input, writerAgents };
+  const distillerAgents = input.distillerAgents ?? ['lead'];
+  if (!Array.isArray(distillerAgents) || distillerAgents.some(a => typeof a !== 'string' || !a.trim()) || distillerAgents.length > 32) throw Error('Invalid distillerAgents');
+  return { enabled: true, semanticSearch: true, usageTracking: true, knowledgeLayer: true, dataDir: DEFAULT_DATA_DIR, ...input, writerAgents, distillerAgents };
 }
-const safeErrors = /^(INVALID_[A-Z_]+|IDEMPOTENCY_CONFLICT|CORRUPT_ENTRY|SYMLINK_DIRECTORY)$/;
+const safeErrors = /^(INVALID_[A-Z_]+|IDEMPOTENCY_CONFLICT|CORRUPT_ENTRY|SYMLINK_DIRECTORY|JOURNAL_DISTILL_ROLE_DENIED)$/;
 function operation(callback) {
   return async (args, context) => {
     try { return JSON.stringify({ ok: true, ...await callback(args, context) }); }
@@ -87,6 +89,23 @@ export default async function JournalPlugin(context, input = {}) {
       }),
     }),
   };
+  if (config.knowledgeLayer) {
+    tools.journal_distill = tool({
+      description: 'Distill raw entries into a durable knowledge record for the current project. Distiller agents only; every source must resolve to a raw entry in this project and every supersedes target to a knowledge record. Superseded records remain readable. Reuse idempotencyKey for an exact retry in the same session.',
+      args: {
+        title: z.string().min(1).max(512), body: z.string().min(1).max(16000),
+        tags: boundedList(128, 16), files: boundedList(),
+        sources: z.array(id()).min(1).max(32),
+        supersedes: z.array(id()).max(8).optional(),
+        idempotencyKey: z.string().min(1).max(256).optional(),
+      },
+      execute: operation(async (args, ctx) => {
+        if (!config.distillerAgents.includes(ctx?.agent)) throw Error('JOURNAL_DISTILL_ROLE_DENIED');
+        const result = await store.distill(args, ctx);
+        return { created: result.created, id: result.knowledge.id, projectKey: store.projectKey, path: result.path };
+      }),
+    });
+  }
   if (config.usageTracking) {
     tools.journal_rate = tool({
       description: "Rate how useful a journal record was, 1 (low) to 5 (high). Any agent may rate: a reader signal, not write authority. The host agent and session id are recorded. The result is the append outcome plus the record's current aggregated summary with replay coverage. Ratings never affect ranking.",

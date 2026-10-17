@@ -14,9 +14,9 @@ const call = async (plugin, name, args = {}, agent = 'lead') => JSON.parse(await
 const usagePath = (root, key) => join(root, 'data', 'projects', key, 'usage.jsonl');
 const usageLines = async (root, key) => (await readFile(usagePath(root, key), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
 
-test('exactly six journal tools; fixed system note survives writes unchanged', async t => {
+test('exactly seven journal tools; fixed system note survives writes unchanged', async t => {
   const { root, plugin } = await fixture(t);
-  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_rate', 'journal_read', 'journal_search', 'journal_stats', 'journal_status', 'journal_write']);
+  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_distill', 'journal_rate', 'journal_read', 'journal_search', 'journal_stats', 'journal_status', 'journal_write']);
   assert.deepEqual(await readdir(root), []); // no startup memory/journal/model initialization
   const before = { system: ['provider'] };
   const hook = plugin['experimental.chat.system.transform'];
@@ -58,7 +58,7 @@ test('disabled plugin, strict config and custom writer', async t => {
 
 test('usageTracking=false omits usage tools and guidance, reports disabled without replaying', async t => {
   const { root, plugin } = await fixture(t, { usageTracking: false });
-  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_read', 'journal_search', 'journal_status', 'journal_write']);
+  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_distill', 'journal_read', 'journal_search', 'journal_status', 'journal_write']);
   const out = { system: [] };
   await plugin['experimental.chat.system.transform']({}, out);
   assert.ok(!out.system[0].includes('journal_rate'));
@@ -219,4 +219,40 @@ test('automatic hit-recording failure is non-fatal to journal_search and observa
   const status = await call(plugin, 'journal_status');
   assert.equal(status.hitRecordingFailures, 1); // degradation observable without failing the search
   assert.equal(status.usageEvents, 0); // the blocked append left nothing to replay
+});
+
+test('journal_distill role gate: entry writers are not distillers; denials write nothing', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'fact', body: 'raw history' });
+  const knowledgeDir = join(root, 'data', 'projects', write.projectKey, 'knowledge');
+  assert.deepEqual(await call(plugin, 'journal_distill', { title: 'k', body: 'distilled', sources: [write.id] }, 'build'),
+    { ok: false, code: 'JOURNAL_DISTILL_ROLE_DENIED' }); // build writes entries but is no default distiller
+  assert.equal(await readdir(knowledgeDir).catch(e => e.code), 'ENOENT');
+  const missing = await call(plugin, 'journal_distill', { title: 'k', body: 'distilled', sources: ['f'.repeat(64)] });
+  assert.deepEqual(missing, { ok: false, code: 'INVALID_SOURCES' });
+  assert.equal(await readdir(knowledgeDir).catch(e => e.code), 'ENOENT'); // failed validation left no directory at all
+  const distilled = await call(plugin, 'journal_distill', { title: 'k', body: 'distilled', sources: [write.id] });
+  assert.equal(distilled.ok, true);
+  assert.equal(distilled.created, true);
+  assert.equal(distilled.projectKey, write.projectKey);
+  assert.match(distilled.id, /^[a-f0-9]{64}$/);
+  assert.match(await readFile(join(knowledgeDir, `${distilled.id}.md`), 'utf8'), /^---\n\{/);
+});
+
+test('custom distillerAgents replace the default gate', async t => {
+  const { plugin } = await fixture(t, { distillerAgents: ['curator'] });
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y' });
+  assert.deepEqual(await call(plugin, 'journal_distill', { title: 'k', body: 'd', sources: [write.id] }),
+    { ok: false, code: 'JOURNAL_DISTILL_ROLE_DENIED' }); // lead is no longer a distiller
+  assert.equal((await call(plugin, 'journal_distill', { title: 'k', body: 'd', sources: [write.id] }, 'curator')).ok, true);
+});
+
+test('knowledgeLayer=false omits journal_distill only; distillerAgents still validated', async t => {
+  const { plugin } = await fixture(t, { knowledgeLayer: false });
+  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_rate', 'journal_read', 'journal_search', 'journal_stats', 'journal_status', 'journal_write']);
+  await assert.rejects(Plugin({}, { distillerAgents: 'lead' }), /Invalid distillerAgents/);
+  await assert.rejects(Plugin({}, { distillerAgents: ['lead', ''] }), /Invalid distillerAgents/);
+  await assert.rejects(Plugin({}, { distillerAgents: Array.from({ length: 33 }, (_, i) => `agent-${i}`) }), /Invalid distillerAgents/);
+  await assert.rejects(Plugin({}, { knowledgeLayer: 'no' }), /Invalid journal option/);
+  await assert.rejects(Plugin({}, { distillerAgent: ['lead'] }), /Unknown journal option/);
 });
