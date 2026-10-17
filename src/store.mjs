@@ -7,6 +7,12 @@ export const hash = value => createHash('sha256').update(value).digest('hex');
 const ID = /^[a-f0-9]{64}$/;
 const MAX_FILE_BYTES = 128 * 1024;
 const MAX_USAGE_BYTES = 1024 * 1024;
+export const MAX_SOURCES = 32;
+export const MAX_SUPERSEDES = 8;
+// Reference resolution treats exactly these codes as "target unresolvable" (missing shape,
+// corrupt or unreadable record). Anything else — a TypeError, an fs surprise — is a bug and
+// must surface verbatim, never mask as a bad reference.
+const RECORD_FAILURE = /^(CORRUPT_ENTRY|SYMLINK_DIRECTORY|INVALID_ENTRY_FILE|INVALID_ID|INVALID_PROJECT)$/;
 export const DEFAULT_DATA_DIR = join(homedir(), '.config', 'opencode', 'opencode-journal');
 
 export function redact(text) {
@@ -56,8 +62,8 @@ function normalizeReferences(value, name, max, required) {
 function storedReferences(meta) {
   try {
     return {
-      sources: normalizeReferences(meta.sources, 'SOURCES', 32, true),
-      supersedes: normalizeReferences(meta.supersedes, 'SUPERSEDES', 8, false),
+      sources: normalizeReferences(meta.sources, 'SOURCES', MAX_SOURCES, true),
+      supersedes: normalizeReferences(meta.supersedes, 'SUPERSEDES', MAX_SUPERSEDES, false),
     };
   } catch (e) {
     if (e.message === 'INVALID_SOURCES' || e.message === 'INVALID_SUPERSEDES') throw Error('CORRUPT_ENTRY');
@@ -180,6 +186,7 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     const end = raw.indexOf('\n---\n', 4);
     if (!raw.startsWith('---\n') || end < 0) throw Error('CORRUPT_ENTRY');
     const meta = JSON.parse(raw.slice(4, end));
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw Error('CORRUPT_ENTRY'); // e.g. `null`/`[]` frontmatter, not a TypeError
     const body = raw.slice(end + 5);
     if (meta.version !== 1 || meta.id !== id || meta.projectKey !== key || !Number.isFinite(Date.parse(meta.createdAt))) throw Error('CORRUPT_ENTRY');
     if (layer === 'knowledge') {
@@ -195,6 +202,7 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
   async function readKnowledge(id, key = projectKey) { return readRecord(id, key, 'knowledge'); }
   // Shared publication for both layers: identical atomic no-replace write, different directory.
   async function publishRecord(layer, record) {
+    if (layer !== 'entries' && layer !== 'knowledge') throw Error('INVALID_LAYER');
     const { body, ...meta } = record;
     await safeDirectory(projects);
     await safeDirectory(await projectPath(projectKey));
@@ -227,16 +235,16 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
   // within the current project: sources to raw entries, supersedes to knowledge records.
   async function distill(input, context = {}) {
     const content = knowledgeContent(input);
-    const sources = normalizeReferences(input.sources, 'SOURCES', 32, true);
+    const sources = normalizeReferences(input.sources, 'SOURCES', MAX_SOURCES, true);
     for (const id of sources) {
       let resolved = null;
-      try { resolved = await read(id); } catch { resolved = null; }
+      try { resolved = await read(id); } catch (e) { if (!RECORD_FAILURE.test(e.message)) throw e; }
       if (resolved === null) throw Error('INVALID_SOURCES');
     }
-    const supersedes = normalizeReferences(input.supersedes, 'SUPERSEDES', 8, false);
+    const supersedes = normalizeReferences(input.supersedes, 'SUPERSEDES', MAX_SUPERSEDES, false);
     for (const id of supersedes) {
       let resolved = null;
-      try { resolved = await readKnowledge(id); } catch { resolved = null; }
+      try { resolved = await readKnowledge(id); } catch (e) { if (!RECORD_FAILURE.test(e.message)) throw e; }
       if (resolved === null) throw Error('INVALID_SUPERSEDES');
     }
     const sessionId = typeof context.sessionID === 'string' ? context.sessionID : null;
