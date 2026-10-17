@@ -31,10 +31,13 @@ function list(value) {
 // filters and pagination: a replacement excluded by tags, dates or page bounds still keeps
 // its predecessor superseded, and chains keep older records superseded transitively.
 // Derivation is complete only when the scan neither truncated nor skipped corrupt records.
+// Identities are composite "<projectKey> <id>" keys: an edge marks the identity in its
+// owner's project only, so scope=all never leaks replacement state across projects. Both
+// parts are 64-hex, so the space separator cannot occur inside either.
 function deriveSupersession(scan) {
-  const supersededIds = new Set();
-  for (const record of scan.entries) for (const id of record.supersedes ?? []) supersededIds.add(id);
-  return { supersededIds, complete: !scan.truncated && scan.corrupt === 0 };
+  const supersededKeys = new Set();
+  for (const record of scan.entries) for (const id of record.supersedes ?? []) supersededKeys.add(`${record.projectKey} ${id}`);
+  return { supersededKeys, complete: !scan.truncated && scan.corrupt === 0 };
 }
 export function createSearch({ store, provider = createProvider(), semanticSearch = true, usageTracking = true }) {
   let degraded = false, lastMode = null, hitRecordingFailures = 0;
@@ -66,7 +69,7 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
     // Supersession is a filter, never a ranking input. Records known superseded from
     // observed replacement edges drop out before ranking and pagination — even when
     // derivation is incomplete, an observed edge still excludes its predecessor.
-    if (supersession && !includeSuperseded) entries = entries.filter(e => !supersession.supersededIds.has(e.id));
+    if (supersession && !includeSuperseded) entries = entries.filter(e => !supersession.supersededKeys.has(`${e.projectKey} ${e.id}`));
     let mode = query === undefined ? 'metadata' : 'text-fallback';
     const semanticCandidates = Math.min(entries.length, 64);
     let ranked = entries.map(entry => ({ entry, score: query === undefined ? 0 : lexical(entry, query) }));
@@ -103,12 +106,12 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
     ranked.sort((a, b) => b.score - a.score || b.entry.createdAt.localeCompare(a.entry.createdAt) || a.entry.id.localeCompare(b.entry.id));
     // Incomplete derivation downgrades every knowledge hit to unknown: candidates may be
     // returned, but nothing is claimed confirmed active (decision 9).
-    const statusOf = id => !supersession.complete ? 'unknown' : supersession.supersededIds.has(id) ? 'superseded' : 'active';
+    const statusOf = e => !supersession.complete ? 'unknown' : supersession.supersededKeys.has(`${e.projectKey} ${e.id}`) ? 'superseded' : 'active';
     const hits = ranked.slice(offset, offset + limit).map(({ entry: e, score }) => ({
       id: e.id, projectKey: e.projectKey, layer, title: e.title, createdAt: e.createdAt,
       tags: e.tags, files: e.files, score: Number(score.toFixed(6)),
       snippet: e.body.replace(/\s+/g, ' ').slice(0, 240),
-      ...(supersession ? { activeStatus: statusOf(e.id) } : {}),
+      ...(supersession ? { activeStatus: statusOf(e) } : {}),
     }));
     if (usageTracking && query !== undefined) {
       // Automatic hit recording is observational (decision 10): failures are counted per

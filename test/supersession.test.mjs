@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createStore } from '../src/store.mjs';
+import { createStore, hash } from '../src/store.mjs';
 import { createSearch } from '../src/search.mjs';
 
 async function fixture(t, projectId = 'supersession-test') {
@@ -238,4 +238,61 @@ test('identical ids across layers cache vectors in separate sidecar namespaces',
   assert.equal(entrySidecar.space, 'sidecar-test-v1');
   assert.equal(knowledgeSidecar.space, 'sidecar-test-v1');
   assert.notEqual(entrySidecar.digest, knowledgeSidecar.digest); // different content, separate caches
+});
+
+test('scope=all derives supersession per project: no cross-project leakage', async t => {
+  const { root, store } = await fixture(t);
+  const other = await createStore({ dataDir: root, directory: root, projectId: 'scope-other' });
+  const source = await rawSource(store);
+  const [a1, a2] = (await chain(store, 2)).records; // A1 ← A2 in the caller's project
+  const otherSource = await rawSource(other);
+  const b1 = (await other.distill({ title: 'B1', body: 'knowledge B alpha b', sources: [otherSource.id], idempotencyKey: 'scope-b1' }, context)).knowledge;
+  // Tampered on-disk edge that same-project validation would never produce: a hand-written
+  // record in A claiming to supersede B's record. Composite keying must ignore it; bare-id
+  // keying would wrongly exclude B1 from every project's results.
+  const forgedId = hash('forged-cross-project-edge');
+  const meta = { version: 1, id: forgedId, projectKey: store.projectKey, createdAt: '2026-10-18T00:00:00.000Z',
+    title: 'forged', sources: [source.id], supersedes: [b1.id] };
+  await writeFile(join(knowledgeDir(store), `${forgedId}.md`), `---\n${JSON.stringify(meta, null, 2)}\n---\nforged body`);
+  const search = createSearch({ store, semanticSearch: false });
+  const found = await search.search({ query: 'alpha', layer: 'knowledge', scope: 'all' });
+  assert.deepEqual(ids(found.hits).sort(), [a2.id, b1.id].sort()); // A1 excluded; B1 survives A's forged edge
+  assert.ok(found.hits.every(h => h.activeStatus === 'active'));
+  assert.equal(found.supersessionComplete, true);
+  const all = await search.search({ query: 'alpha', layer: 'knowledge', scope: 'all', includeSuperseded: true });
+  assert.equal(all.hits.find(h => h.id === a1.id).activeStatus, 'superseded');
+  assert.equal(all.hits.find(h => h.id === b1.id).activeStatus, 'active'); // never superseded by another project's edge
+});
+
+test('knowledge search on a project with zero knowledge records is complete and empty', async t => {
+  const { store } = await fixture(t);
+  await rawSource(store); // an entry exists; the knowledge namespace stays empty
+  const found = await knowledgeSearch(store);
+  assert.deepEqual(found.hits, []);
+  assert.equal(found.supersessionComplete, true);
+  assert.equal(found.totalWithinScan, 0);
+});
+
+test('metadata-mode knowledge search lists the layer without recording hit events', async t => {
+  const { store } = await fixture(t);
+  const { records } = await chain(store, 1);
+  const search = createSearch({ store, semanticSearch: false });
+  const found = await search.search({ layer: 'knowledge' }); // no query → metadata mode
+  assert.equal(found.mode, 'metadata');
+  assert.deepEqual(ids(found.hits), [records[0].id]);
+  assert.equal(found.hits[0].layer, 'knowledge');
+  assert.equal(found.hits[0].activeStatus, 'active');
+  assert.equal(await readFile(join(store.projectDir, 'usage.jsonl'), 'utf8').catch(e => e.code), 'ENOENT'); // no hit events
+});
+
+test('semantic mode filters superseded records before the candidate bound', async t => {
+  const { store } = await fixture(t);
+  const [, b] = (await chain(store, 2)).records; // A ← B
+  let calls = 0;
+  const provider = { space: 'semantic-supersession-v1', async embed() { calls++; return [1, 0]; } };
+  const search = createSearch({ store, provider });
+  const found = await search.search({ query: 'alpha', layer: 'knowledge' });
+  assert.equal(found.mode, 'hybrid');
+  assert.deepEqual(ids(found.hits), [b.id]);
+  assert.equal(calls, 2); // query + B only: the superseded record never reached embedding work
 });
