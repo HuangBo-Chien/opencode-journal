@@ -98,3 +98,90 @@ test('writes reject oversized content and redact obvious credentials', async t =
   assert.match(saved.entry.body, /REDACTED/);
   assert.equal((await readdir(join(store.projectDir, 'entries'))).length, 1);
 });
+
+const usageLinesOf = async store => (await readFile(join(store.projectDir, 'usage.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+
+test('query search records hits with host context; metadata scans and off-page results record nothing', async t => {
+  const { store } = await fixture(t);
+  await store.write(entry, context);
+  const search = createSearch({ store, semanticSearch: false });
+  const scanned = await search.search({}, context);
+  assert.equal(scanned.mode, 'metadata');
+  assert.equal(await readFile(join(store.projectDir, 'usage.jsonl'), 'utf8').catch(e => e.code), 'ENOENT');
+  const found = await search.search({ query: '任務修復' }, { agent: 'lead', sessionID: 'session-a' });
+  assert.equal(found.hits.length, 1);
+  const [line] = await usageLinesOf(store);
+  assert.deepEqual([line.t, line.id, line.layer, line.q, line.sid, line.agent], ['hit', found.hits[0].id, 'entries', true, 'session-a', 'lead']);
+  assert.match(line.id, /^[a-f0-9]{64}$/);
+  assert.equal(typeof line.ts, 'string');
+  await search.search({}, context); // scans still record nothing once usage exists
+  assert.equal((await usageLinesOf(store)).length, 1);
+  await store.write({ title: '任務修復 again', body: 'another 任務修復 entry' }, context);
+  const paged = await search.search({ query: '任務修復', limit: 1 }, context);
+  assert.equal(paged.hits.length, 1);
+  assert.equal(paged.totalWithinScan, 2);
+  assert.equal((await usageLinesOf(store)).length, 2); // the off-page result created no hit
+});
+
+test('ranking purity and immutability: recording never perturbs results or entry bytes', async t => {
+  const { store } = await fixture(t);
+  const saved = await store.write(entry, context);
+  const before = await readFile(saved.path);
+  const search = createSearch({ store, semanticSearch: false });
+  const args = { query: '任務修復' };
+  const first = await search.search(args, context);
+  const second = await search.search(args, context);
+  assert.deepEqual(second.hits, first.hits); // identical order and scores after a hit was recorded
+  assert.deepEqual(await readFile(saved.path), before); // entry .md byte-identical
+  const [item] = (await store.usageSummary(store.projectKey)).items;
+  assert.equal(item.hits, 2); // repeated same-session hit still counts as exposure
+  assert.equal(item.distinctSessions, 1);
+});
+
+test('missing session ids record hits but never coalesce into a shared distinct session', async t => {
+  const { store } = await fixture(t);
+  await store.write(entry, context);
+  const search = createSearch({ store, semanticSearch: false });
+  await search.search({ query: '任務修復' }, {});
+  await search.search({ query: '任務修復' }, {});
+  const [line, second] = await usageLinesOf(store);
+  assert.equal('sid' in line, false); // absent session id is omitted, not null
+  assert.deepEqual([second.id, 'sid' in second], [line.id, false]);
+  const [item] = (await store.usageSummary(store.projectKey)).items;
+  assert.equal(item.hits, 2);
+  assert.equal(item.distinctSessions, 0); // no synthetic shared session
+});
+
+test('usageTracking=false search records nothing and reports a constant disabled counter', async t => {
+  const { store } = await fixture(t);
+  await store.write(entry, context);
+  const search = createSearch({ store, semanticSearch: false, usageTracking: false });
+  assert.equal((await search.search({ query: '任務修復' }, context)).hits.length, 1);
+  assert.equal(await readFile(join(store.projectDir, 'usage.jsonl'), 'utf8').catch(e => e.code), 'ENOENT');
+  assert.equal(search.status().hitRecordingFailures, null);
+});
+
+test('automatic hit-recording failure never fails search and is counted per event', async t => {
+  const { store } = await fixture(t);
+  await store.write(entry, context);
+  await store.write({ title: '任務修復 again', body: 'another 任務修復 entry' }, context);
+  const search = createSearch({ store, semanticSearch: false });
+  t.mock.method(store, 'appendUsage', () => { throw Error('DISK_FULL'); });
+  const found = await search.search({ query: '任務修復' }, context);
+  assert.equal(found.mode, 'text-fallback');
+  assert.equal(found.hits.length, 2);
+  assert.equal(search.status().hitRecordingFailures, 2); // one failed event per returned hit
+  assert.equal(await readFile(join(store.projectDir, 'usage.jsonl'), 'utf8').catch(e => e.code), 'ENOENT');
+});
+
+test('cross-project search records each hit under its target project, not the caller', async t => {
+  const { root, store } = await fixture(t);
+  const other = await createStore({ dataDir: root, directory: root, projectId: 'other-project' });
+  const mine = await store.write(entry, context);
+  const theirs = await other.write({ title: '任務修復 cross', body: 'cross-project 任務修復 decision' }, context);
+  const search = createSearch({ store, semanticSearch: false });
+  const found = await search.search({ query: '任務修復', scope: 'all' }, context);
+  assert.equal(found.hits.length, 2);
+  assert.deepEqual((await usageLinesOf(store)).map(l => l.id), [mine.entry.id]); // caller's log: only its own entry
+  assert.deepEqual((await usageLinesOf(other)).map(l => l.id), [theirs.entry.id]);
+});

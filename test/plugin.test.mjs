@@ -182,3 +182,41 @@ test('journal_status counts replayed usage events with coverage when tracking is
   assert.equal(status.usageEvents, 2);
   assert.deepEqual(status.usageCoverage, { replayed: 2, truncated: false, filesConsidered: 1 });
 });
+
+test('journal_search records automatic hits with host context; status reports the failure counter', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: '決策', body: 'usage hits are observational 任務修復 signals' });
+  const found = await call(plugin, 'journal_search', { query: '任務修復' });
+  assert.equal(found.ok, true);
+  assert.equal(found.hits.length, 1);
+  const [line] = await usageLines(root, write.projectKey);
+  assert.deepEqual([line.t, line.id, line.layer, line.q, line.sid, line.agent], ['hit', write.id, 'entries', true, 'test-session', 'lead']);
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.hitRecordingFailures, 0);
+  assert.equal(status.usageEvents, 1); // automatic hits replay like any usage event
+  assert.deepEqual(status.usageCoverage, { replayed: 1, truncated: false, filesConsidered: 1 });
+});
+
+test('usageTracking=false plugin records no hits and reports the disabled shape for all usage fields', async t => {
+  const { root, plugin } = await fixture(t, { usageTracking: false });
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y 任務修復' });
+  const found = await call(plugin, 'journal_search', { query: '任務修復' });
+  assert.equal(found.ok, true);
+  assert.equal(found.hits.length, 1);
+  assert.equal(await readFile(usagePath(root, write.projectKey), 'utf8').catch(e => e.code), 'ENOENT');
+  const status = await call(plugin, 'journal_status');
+  assert.deepEqual({ usageTracking: status.usageTracking, usageEvents: status.usageEvents, usageCoverage: status.usageCoverage, hitRecordingFailures: status.hitRecordingFailures },
+    { usageTracking: false, usageEvents: null, usageCoverage: null, hitRecordingFailures: null });
+});
+
+test('automatic hit-recording failure is non-fatal to journal_search and observable via journal_status', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y 任務修復' });
+  await mkdir(join(root, 'data', 'projects', write.projectKey, 'usage.jsonl')); // usage log exists but is unwritable (EISDIR)
+  const found = await call(plugin, 'journal_search', { query: '任務修復' });
+  assert.equal(found.ok, true);
+  assert.equal(found.hits.length, 1);
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.hitRecordingFailures, 1); // degradation observable without failing the search
+  assert.equal(status.usageEvents, 0); // the blocked append left nothing to replay
+});

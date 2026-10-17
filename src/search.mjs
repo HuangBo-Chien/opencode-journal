@@ -27,8 +27,8 @@ function list(value) {
   if (!Array.isArray(value) || value.length > 32 || value.some(v => typeof v !== 'string' || !v.length || v.length > 512)) throw Error('INVALID_FILTER');
   return value;
 }
-export function createSearch({ store, provider = createProvider(), semanticSearch = true }) {
-  let degraded = false, lastMode = null;
+export function createSearch({ store, provider = createProvider(), semanticSearch = true, usageTracking = true }) {
+  let degraded = false, lastMode = null, hitRecordingFailures = 0;
   let queue = Promise.resolve();
   // Serialize semantic operations for this instance: bounded CPU and no duplicate
   // sidecar writes during concurrent tool calls. Entry writes do not wait on it.
@@ -37,7 +37,7 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
     queue = next.catch(() => {});
     return next;
   }
-  async function search(args = {}) {
+  async function search(args = {}, context) {
     const limit = args.limit ?? 5, offset = args.offset ?? 0;
     if (!Number.isInteger(limit) || limit < 1 || limit > 50 || !Number.isInteger(offset) || offset < 0 || offset > 2000) throw Error('INVALID_PAGINATION');
     const query = args.query === undefined ? undefined : text(args.query, 'QUERY', 2000);
@@ -86,10 +86,21 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
       tags: e.tags, files: e.files, score: Number(score.toFixed(6)),
       snippet: e.body.replace(/\s+/g, ' ').slice(0, 240),
     }));
+    if (usageTracking && query !== undefined) {
+      // Automatic hit recording is observational (decision 10): failures are counted per
+      // failed event — not per search — so the magnitude of degradation stays observable in
+      // status() while never failing a search. Runs outside exclusive(): usage appends are
+      // cheap, local and concurrency-safe, so they must never wait behind embedding work.
+      const ctx = context ?? {};
+      for (const hit of hits) {
+        try { await store.appendUsage(hit.projectKey, { t: 'hit', id: hit.id, layer: 'entries', q: true }, ctx); }
+        catch { hitRecordingFailures++; }
+      }
+    }
     lastMode = mode;
     const { entries: ignored, ...scanInfo } = scan;
     return { mode, degraded, hits, totalWithinScan: ranked.length, nextOffset: offset + hits.length < ranked.length ? offset + hits.length : null, scan: scanInfo,
       semantic: { considered: mode === 'hybrid' ? semanticCandidates : 0, truncated: mode === 'hybrid' && entries.length > 64 } };
   }
-  return { search, status: () => ({ semanticSearch, embeddingSpace: provider.space, degraded, lastMode }) };
+  return { search, status: () => ({ semanticSearch, embeddingSpace: provider.space, degraded, lastMode, hitRecordingFailures: usageTracking ? hitRecordingFailures : null }) };
 }
