@@ -157,7 +157,7 @@ test('journal_stats slices top, reports replay coverage and decision-6 ordering'
   assert.deepEqual(sliced.items.map(i => i.id), [ID_A, ID_B]);
   assert.equal((await call(plugin, 'journal_stats', { top: 1 })).items.length, 1); // top bounds accepted
   assert.equal((await call(plugin, 'journal_stats', { top: 50 })).items.length, 3);
-  for (const top of [0, 51, 1.5]) assert.deepEqual(await call(plugin, 'journal_stats', { top }), { ok: false, code: 'INVALID_PAGINATION' });
+  for (const top of [0, 51, 1.5]) assert.deepEqual(await call(plugin, 'journal_stats', { top }), { ok: false, code: 'INVALID_TOP' });
 });
 
 test('journal_stats default top stays 20 across more identities', async t => {
@@ -181,6 +181,23 @@ test('journal_status counts replayed usage events with coverage when tracking is
   assert.equal(status.usageTracking, true);
   assert.equal(status.usageEvents, 2);
   assert.deepEqual(status.usageCoverage, { replayed: 2, truncated: false, filesConsidered: 1 });
+});
+
+test('journal_status discloses TRUNCATED usage coverage when events exceed the replay budget', async t => {
+  const { root, plugin } = await fixture(t);
+  const { projectKey } = await call(plugin, 'journal_status');
+  await mkdir(join(root, 'data', 'projects', projectKey), { recursive: true });
+  const ID = i => (i + 1).toString(16).padStart(64, '0');
+  const hit = i => JSON.stringify({ t: 'hit', id: ID(i), layer: 'entries', q: true, sid: 's1', ts: '2026-10-17T00:00:00.000Z' });
+  // A rotated generation plus the current log: 20,100 valid events against a 20,000-event budget.
+  await writeFile(join(root, 'data', 'projects', projectKey, 'usage.1.jsonl'), Array.from({ length: 20000 }, (_, i) => hit(i)).join('\n') + '\n');
+  await writeFile(usagePath(root, projectKey), Array.from({ length: 100 }, (_, i) => hit(i)).join('\n') + '\n');
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.usageTracking, true);
+  assert.equal(status.usageCoverage.truncated, true); // the bound is disclosed, never silently implied complete
+  assert.equal(status.usageEvents, 20000); // the replayed count, not the 20,100 lifetime events
+  assert.equal(status.usageCoverage.replayed, 20000);
+  assert.equal(status.usageCoverage.filesConsidered, 2);
 });
 
 test('journal_search records automatic hits with host context; status reports the failure counter', async t => {
@@ -349,6 +366,26 @@ test('knowledgeLayer=false journal_status skips the knowledge scan and reports n
   const status = await call(plugin, 'journal_status');
   assert.equal(status.knowledgeWithinScan, null);
   assert.equal(status.knowledgeScan, null);
+});
+
+test('both switches off: body-only NOTE, double-null disabled status, exactly the original four tools', async t => {
+  const { plugin } = await fixture(t, { usageTracking: false, knowledgeLayer: false });
+  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_read', 'journal_search', 'journal_status', 'journal_write']);
+  const out = { system: [] };
+  await plugin['experimental.chat.system.transform']({}, out);
+  assert.ok(out.system[0].includes('Journal tools provide historical records')); // NOTE is body-only
+  assert.ok(!out.system[0].includes('journal_rate'));
+  assert.ok(!out.system[0].includes('layer=knowledge'));
+  const status = await call(plugin, 'journal_status');
+  assert.deepEqual({
+    usageTracking: status.usageTracking, usageEvents: status.usageEvents, usageCoverage: status.usageCoverage,
+    knowledgeWithinScan: status.knowledgeWithinScan, knowledgeScan: status.knowledgeScan,
+    hitRecordingFailures: status.hitRecordingFailures,
+  }, {
+    usageTracking: false, usageEvents: null, usageCoverage: null,
+    knowledgeWithinScan: null, knowledgeScan: null,
+    hitRecordingFailures: null,
+  });
 });
 
 test('NOTE composes from the enabled feature set with constant bytes', async t => {

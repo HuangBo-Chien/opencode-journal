@@ -133,6 +133,8 @@ test('ranking purity and immutability: recording never perturbs results or entry
   const second = await search.search(args, context);
   assert.deepEqual(second.hits, first.hits); // identical order and scores after a hit was recorded
   assert.deepEqual(await readFile(saved.path), before); // entry .md byte-identical
+  await store.rate(store.projectKey, saved.entry.id, 'entries', 5, context);
+  assert.deepEqual(await readFile(saved.path), before); // rating never rewrites the record either
   const [item] = (await store.usageSummary(store.projectKey)).items;
   assert.equal(item.hits, 2); // repeated same-session hit still counts as exposure
   assert.equal(item.distinctSessions, 1);

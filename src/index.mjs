@@ -155,7 +155,7 @@ export default async function JournalPlugin(context, input = {}) {
       args: { projectKey: id().optional(), top: z.number().int().min(1).max(50).optional() },
       execute: operation(async args => {
         const top = args.top ?? 20;
-        if (!Number.isInteger(top) || top < 1 || top > 50) throw Error('INVALID_PAGINATION');
+        if (!Number.isInteger(top) || top < 1 || top > 50) throw Error('INVALID_TOP');
         const { items, coverage } = await store.usageSummary(args.projectKey ?? store.projectKey);
         // knowledgeLayer=false aggregates entries-layer groups only (decision 8); replay
         // coverage still reports everything the replay touched.

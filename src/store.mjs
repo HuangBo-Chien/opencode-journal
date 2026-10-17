@@ -361,7 +361,8 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
       try {
         const stat = await lstat(file);
         if (!stat.isFile() || stat.isSymbolicLink()) continue;
-        ({ text, headSkipped } = await readTail(file, stat.size, maxBytes));
+        // Tail-read within the REMAINING budget: total physical inspection stays ≤ maxBytes, not per-file.
+        ({ text, headSkipped } = await readTail(file, stat.size, maxBytes - bytes));
       } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
       filesConsidered++;
       truncated ||= headSkipped;
@@ -394,9 +395,12 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
         record.hits++;
         if (session !== null) record.sessions.add(session);
       } else {
-        if (session !== null) record.opinions.set(`${session}\u0000${event.agent ?? null}`, event.score);
+        // Agent identity coerces exactly like lastRate: a tampered non-string agent must
+        // never stringify into the same opinion key as its string spelling.
+        const agent = typeof event.agent === 'string' ? event.agent : null;
+        if (session !== null) record.opinions.set(`${session}\u0000${agent}`, event.score);
         else record.unattributed.push(event.score); // a rating without a session id stands as its own opinion
-        record.lastRate = { score: event.score, agent: typeof event.agent === 'string' ? event.agent : null, ts: typeof event.ts === 'string' ? event.ts : null };
+        record.lastRate = { score: event.score, agent, ts: typeof event.ts === 'string' ? event.ts : null };
       }
       if (typeof event.ts === 'string') record.lastSeenAt = event.ts;
     }

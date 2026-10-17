@@ -111,7 +111,9 @@ Knowledge records in `knowledge/` share the entry format plus `sources` and
 separate namespace. `usage.jsonl` is an append-only, best-effort log of hit and
 rating events; it rotates to `usage.<n>.jsonl` at 1 MB without overwriting
 older logs, and summaries replay newest-first within a bounded budget with
-reported coverage.
+reported coverage. If rotation repeatedly fails or slots exhaust,
+`usage.jsonl` grows unbounded while reads stay protected by the bounded
+replay; the degradation is observable via coverage.
 
 Default identity hashes the canonical worktree path (case-normalized on
 Windows). Moving a project changes this default identity; old entries remain
@@ -226,7 +228,7 @@ isolation, relocation identity, Chinese lookup, filters, corrupt records,
 invalid vectors, stale sidecars, fallback, chunk coverage, write authorization,
 constant system context and bounded scans, plus usage events, rating
 aggregation, stats coverage and ordering, log rotation, supersession, reference
-validation and the knowledge layer. The suite has grown to 88 automated tests.
+validation and the knowledge layer. The suite has grown to 91 automated tests.
 The smoke script separately checks real Chinese semantic ranking.
 
 Initial validation on this machine: 11 automated tests passed; the pinned local

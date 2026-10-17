@@ -83,6 +83,16 @@ test('ratings without a host session id each stand as their own opinion', async 
   assert.deepEqual(item.ratings, { count: 2, avg: 4, last: { score: 5, agent: 'general', ts: T1 } });
 });
 
+test('tampered non-string agent fields never collide with string agent opinions', async t => {
+  const { store } = await fixture(t);
+  await seed(store, 'usage.jsonl', [
+    rate({ score: 5, agent: 123 }),
+    rate({ score: 1, agent: '123' }),
+  ]);
+  const item = (await store.usageSummary(store.projectKey)).items.find(i => i.id === ID_A);
+  assert.deepEqual(item.ratings, { count: 2, avg: 3, last: { score: 1, agent: '123', ts: T1 } }); // two opinions, no coerced collision
+});
+
 test('hit counting keeps repeats and only deduplicates distinct valid sessions', async t => {
   const { store } = await fixture(t);
   await seed(store, 'usage.jsonl', [
