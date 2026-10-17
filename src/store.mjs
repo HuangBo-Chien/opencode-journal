@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, writeFile, readFile, link, unlink, rename, realpath, lstat, opendir } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, appendFile, open, link, unlink, rename, realpath, lstat, opendir } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { homedir } from 'node:os';
 
 export const hash = value => createHash('sha256').update(value).digest('hex');
 const ID = /^[a-f0-9]{64}$/;
 const MAX_FILE_BYTES = 128 * 1024;
+const MAX_USAGE_BYTES = 1024 * 1024;
 export const DEFAULT_DATA_DIR = join(homedir(), '.config', 'opencode', 'opencode-journal');
 
 export function redact(text) {
@@ -68,6 +69,51 @@ async function directoryItems(dir, max) {
   } catch (e) { if (e.code !== 'ENOENT') throw e; }
   return { items, truncated };
 }
+function parseUsageLine(line) {
+  try {
+    const value = JSON.parse(line);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    if (value.t !== 'hit' && value.t !== 'rate') return null;
+    if (typeof value.id !== 'string' || !ID.test(value.id)) return null;
+    if (value.layer !== 'entries' && value.layer !== 'knowledge') return null;
+    return value;
+  } catch { return null; }
+}
+// Newest lines live at the tail; never read more than the replay budget can inspect.
+async function readTail(file, size, budget) {
+  const handle = await open(file, 'r');
+  try {
+    const length = Math.min(size, budget);
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, size - length);
+    return { text: buffer.toString('utf8', 0, bytesRead), headSkipped: bytesRead < size };
+  } finally { await handle.close(); }
+}
+// Rotation claims the next free slot exclusively (wx), then atomically renames the log into that
+// claim, so concurrent rotators archive exactly once and never overwrite an existing log.
+async function rotateUsage(dir) {
+  const current = join(dir, 'usage.jsonl');
+  for (let n = 1; n < 10000; n++) {
+    const target = join(dir, `usage.${n}.jsonl`);
+    try {
+      const claim = await open(target, 'wx', 0o600);
+      await claim.close();
+    } catch (e) {
+      if (e.code === 'EEXIST') continue; // slot taken
+      throw e;
+    }
+    try {
+      await rename(current, target); // replaces only our own empty claim
+      return target;
+    } catch (e) {
+      await unlink(target).catch(() => {}); // release the claim
+      if (e.code === 'ENOENT') return null; // another process rotated first
+      throw e;
+    }
+  }
+  return null;
+}
+const descending = (a, b) => (a < b ? 1 : a > b ? -1 : 0);
 
 export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA_DIR } = {}) {
   if (typeof directory !== 'string' || !directory.length) throw Error('PROJECT_DIRECTORY_REQUIRED');
@@ -167,5 +213,111 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     await safeDirectory(dir);
     await publish(join(dir, `${validateId(id)}.json`), JSON.stringify(value), true);
   }
-  return { projectKey, projectDir, dataDir: root, write, read, scan, readIndex, writeIndex };
+  async function appendUsage(key, event, context = {}) {
+    if (!event || typeof event !== 'object' || Array.isArray(event)) throw Error('INVALID_EVENT');
+    if (event.t !== 'hit' && event.t !== 'rate') throw Error('INVALID_EVENT');
+    validateId(event.id);
+    if (event.layer !== 'entries' && event.layer !== 'knowledge') throw Error('INVALID_LAYER');
+    const record = { t: event.t, id: event.id, layer: event.layer };
+    if (event.t === 'hit') {
+      if (event.q !== true) throw Error('INVALID_EVENT');
+      record.q = true;
+    } else {
+      if (!Number.isInteger(event.score) || event.score < 1 || event.score > 5) throw Error('INVALID_SCORE');
+      record.score = event.score;
+    }
+    if (typeof context.sessionID === 'string') record.sid = context.sessionID;
+    if (typeof context.agent === 'string') record.agent = context.agent;
+    record.ts = new Date().toISOString();
+    const dir = await projectPath(key);
+    await safeDirectory(projects);
+    await safeDirectory(dir);
+    const file = join(dir, 'usage.jsonl');
+    try { if ((await lstat(file)).isSymbolicLink()) throw Error('SYMLINK_DIRECTORY'); }
+    catch (e) { if (e.code !== 'ENOENT') throw e; }
+    await appendFile(file, `${JSON.stringify(record)}\n`, { flag: 'a', mode: 0o600 });
+    try { if ((await lstat(file)).size > MAX_USAGE_BYTES) await rotateUsage(dir); }
+    catch (e) { if (e.code !== 'ENOENT') throw e; } // a concurrent rotation already archived the log
+    return record;
+  }
+  // Events are returned in append order (oldest→newest) so consumers fold last-wins in one pass.
+  async function readUsage(key, { maxEvents = 20000, maxBytes = 4 * 1024 * 1024 } = {}) {
+    const dir = await projectPath(key);
+    const found = await directoryItems(dir, 4096);
+    const generations = [];
+    for (const item of found.items) {
+      const match = /^usage\.(\d+)\.jsonl$/.exec(item.name);
+      if (match && item.isFile()) generations.push(Number(match[1]));
+    }
+    generations.sort((a, b) => b - a);
+    const events = [];
+    let bytes = 0;
+    let truncated = found.truncated;
+    let filesConsidered = 0;
+    outer: for (const name of ['usage.jsonl', ...generations.map(n => `usage.${n}.jsonl`)]) {
+      const file = join(dir, name);
+      let text = '', headSkipped = false;
+      try {
+        const stat = await lstat(file);
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+        ({ text, headSkipped } = await readTail(file, stat.size, maxBytes));
+      } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+      filesConsidered++;
+      truncated ||= headSkipped;
+      const lines = text.split('\n');
+      if (text.endsWith('\n')) lines.pop();
+      else if (lines.length) bytes += Buffer.byteLength(lines.pop()); // trailing partial write: never an event, bytes still count
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const cost = Buffer.byteLength(lines[i]) + 1;
+        if (events.length >= maxEvents || bytes + cost > maxBytes) { truncated = true; break outer; }
+        bytes += cost;
+        const parsed = parseUsageLine(lines[i]);
+        if (parsed) events.push(parsed);
+      }
+    }
+    events.reverse();
+    return { events, coverage: { replayed: events.length, truncated, filesConsidered } };
+  }
+  async function usageSummary(key, limits) {
+    const { events, coverage } = await readUsage(key, limits);
+    const records = new Map();
+    for (const event of events) {
+      const identity = `${event.layer}\u0000${event.id}`;
+      let record = records.get(identity);
+      if (!record) {
+        record = { layer: event.layer, id: event.id, hits: 0, sessions: new Set(), opinions: new Map(), unattributed: [], lastRate: null, lastSeenAt: null };
+        records.set(identity, record);
+      }
+      const session = typeof event.sid === 'string' && event.sid ? event.sid : null;
+      if (event.t === 'hit') {
+        record.hits++;
+        if (session !== null) record.sessions.add(session);
+      } else {
+        if (session !== null) record.opinions.set(`${session}\u0000${event.agent ?? null}`, event.score);
+        else record.unattributed.push(event.score); // a rating without a session id stands as its own opinion
+        record.lastRate = { score: event.score, agent: typeof event.agent === 'string' ? event.agent : null, ts: typeof event.ts === 'string' ? event.ts : null };
+      }
+      if (typeof event.ts === 'string') record.lastSeenAt = event.ts;
+    }
+    const items = [...records.values()].map(record => {
+      const scores = [...record.opinions.values(), ...record.unattributed];
+      return {
+        projectKey: key,
+        layer: record.layer,
+        id: record.id,
+        hits: record.hits,
+        distinctSessions: record.sessions.size,
+        ratings: { count: scores.length, avg: scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null, last: record.lastRate },
+        lastSeenAt: record.lastSeenAt,
+      };
+    });
+    items.sort((a, b) =>
+      b.distinctSessions - a.distinctSessions ||
+      b.hits - a.hits ||
+      descending(a.lastSeenAt ?? '', b.lastSeenAt ?? '') ||
+      (a.layer < b.layer ? -1 : a.layer > b.layer ? 1 : 0) ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return { items, coverage };
+  }
+  return { projectKey, projectDir, dataDir: root, write, read, scan, readIndex, writeIndex, appendUsage, readUsage, usageSummary };
 }
