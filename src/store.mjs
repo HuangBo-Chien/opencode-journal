@@ -324,5 +324,29 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
       (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     return { items, coverage };
   }
-  return { projectKey, projectDir, dataDir: root, write, read, scan, readIndex, writeIndex, appendUsage, readUsage, usageSummary };
+  // rate routes its sibling calls through the store object itself so each step stays
+  // individually replaceable in tests (t.mock.method(store, 'usageSummary', ...)).
+  const store = {
+    projectKey, projectDir, dataDir: root, write, read, scan, readIndex, writeIndex, appendUsage, readUsage, usageSummary,
+    rate: async (key, id, layer, score, context = {}) => {
+      if (layer !== 'entries' && layer !== 'knowledge') throw Error('INVALID_LAYER');
+      if (!Number.isInteger(score) || score < 1 || score > 5) throw Error('INVALID_SCORE');
+      // Resolve the target before appending: an explicit rating is an intentional act, never a blind event.
+      if (layer === 'entries') {
+        if ((await store.read(id, key)) === null) throw Error('JOURNAL_NOT_FOUND');
+      } else {
+        // Extension point: knowledge target resolution lands with the knowledge layer (readKnowledge).
+        throw Error('JOURNAL_NOT_FOUND');
+      }
+      await store.appendUsage(key, { t: 'rate', id, layer, score }, context);
+      try {
+        const { items, coverage } = await store.usageSummary(key);
+        return { recorded: true, summary: items.find(item => item.layer === layer && item.id === id) ?? null, coverage };
+      } catch {
+        // Decision 11: the durable append alone defines success; a summary failure must not invite retries.
+        return { recorded: true, summary: null, summaryUnavailable: true };
+      }
+    },
+  };
+  return store;
 }

@@ -232,3 +232,47 @@ test('usage replay of an empty project is empty with honest coverage', async t =
   assert.deepEqual(await store.usageSummary(empty), { items: [], coverage: { replayed: 0, truncated: false, filesConsidered: 0 } });
   assert.deepEqual(await store.readUsage(empty), { events: [], coverage: { replayed: 0, truncated: false, filesConsidered: 0 } });
 });
+
+test('rate resolves the target first, records host context and returns the target summary', async t => {
+  const { root, store } = await fixture(t);
+  const { entry } = await store.write({ title: 'decision', body: 'usage signals' }, { agent: 'lead', sessionID: 's1' });
+  const result = await store.rate(store.projectKey, entry.id, 'entries', 4, { agent: 'lead', sessionID: 's1' });
+  assert.equal(result.recorded, true);
+  assert.equal(result.summaryUnavailable, undefined);
+  assert.deepEqual(result.summary, {
+    projectKey: store.projectKey, layer: 'entries', id: entry.id, hits: 0, distinctSessions: 0,
+    ratings: { count: 1, avg: 4, last: { score: 4, agent: 'lead', ts: result.summary.ratings.last.ts } },
+    lastSeenAt: result.summary.lastSeenAt,
+  });
+  assert.deepEqual(result.coverage, { replayed: 1, truncated: false, filesConsidered: 1 });
+  const [line] = (await seeded(store, 'usage.jsonl')).trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual([line.t, line.id, line.layer, line.score, line.sid, line.agent], ['rate', entry.id, 'entries', 4, 's1', 'lead']);
+  const other = await createStore({ dataDir: root, directory: root, projectId: 'other' });
+  await assert.rejects(store.rate(other.projectKey, entry.id, 'entries', 3), /JOURNAL_NOT_FOUND/); // target must resolve in the target project
+});
+
+test('rate validates arguments and fails explicitly before recording anything', async t => {
+  const { store } = await fixture(t);
+  const { entry } = await store.write({ title: 't', body: 'b' });
+  await assert.rejects(store.rate(store.projectKey, 'f'.repeat(64), 'entries', 3), /JOURNAL_NOT_FOUND/);
+  await assert.rejects(store.rate(store.projectKey, entry.id, 'wiki', 3), /INVALID_LAYER/);
+  await assert.rejects(store.rate(store.projectKey, entry.id, 'entries', 0), /INVALID_SCORE/);
+  await assert.rejects(store.rate(store.projectKey, entry.id, 'entries', 5.5), /INVALID_SCORE/);
+  await assert.rejects(store.rate(store.projectKey, entry.id, 'knowledge', 3), /JOURNAL_NOT_FOUND/); // knowledge resolution lands with the knowledge layer
+  await writeFile(join(store.projectDir, 'entries', `${entry.id}.md`), 'corrupt');
+  await assert.rejects(store.rate(store.projectKey, entry.id, 'entries', 3), /CORRUPT_ENTRY/);
+  assert.equal(await seeded(store, 'usage.jsonl').catch(e => e.code), 'ENOENT'); // no failed attempt appended an event
+});
+
+test('rate success is the append alone: a summary failure still reports recorded (decision 11)', async t => {
+  const { store } = await fixture(t);
+  const { entry } = await store.write({ title: 't', body: 'b' }, { agent: 'lead', sessionID: 's1' });
+  const broken = t.mock.method(store, 'usageSummary', async () => { throw Error('REPLAY_FAILED'); });
+  const degraded = await store.rate(store.projectKey, entry.id, 'entries', 5, { agent: 'lead', sessionID: 's1' });
+  assert.deepEqual(degraded, { recorded: true, summary: null, summaryUnavailable: true });
+  assert.equal(broken.mock.calls.length, 1);
+  assert.equal((await seeded(store, 'usage.jsonl')).trim().split('\n').length, 1); // the append still happened
+  const failing = t.mock.method(store, 'appendUsage', async () => { throw Error('DISK_FULL'); });
+  await assert.rejects(store.rate(store.projectKey, entry.id, 'entries', 5), /DISK_FULL/); // append failure propagates
+  assert.equal((await seeded(store, 'usage.jsonl')).trim().split('\n').length, 1); // nothing new recorded
+});
