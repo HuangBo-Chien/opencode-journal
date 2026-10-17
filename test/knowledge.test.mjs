@@ -170,6 +170,21 @@ test('non-object frontmatter reads as CORRUPT_ENTRY, not a TypeError', async t =
   await assert.rejects(store.read(entry.entry.id), /CORRUPT_ENTRY/); // same guard covers the write-retry read
 });
 
+test('unparseable frontmatter is CORRUPT_ENTRY and fails reference resolution with the reference codes', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 's');
+  const entryPath = join(store.projectDir, 'entries', `${source.entry.id}.md`);
+  const entryBytes = await readFile(entryPath, 'utf8');
+  await writeFile(entryPath, '---\n{"title": nope}\n---\nbody');
+  await assert.rejects(store.read(source.entry.id), /CORRUPT_ENTRY/);
+  await assert.rejects(store.distill({ title: 'K', body: 'b', sources: [source.entry.id] }, context), /INVALID_SOURCES/);
+  await writeFile(entryPath, entryBytes); // restore: the same id must serve as a valid source again
+  const saved = await store.distill({ title: 'k', body: 'b', sources: [source.entry.id] }, context);
+  await writeFile(saved.path, '---\n{"title": nope}\n---\nbody');
+  await assert.rejects(store.readKnowledge(saved.knowledge.id), /CORRUPT_ENTRY/);
+  await assert.rejects(store.distill({ title: 'K2', body: 'b', sources: [source.entry.id], supersedes: [saved.knowledge.id] }, context), /INVALID_SUPERSEDES/);
+});
+
 test('bad-shape stored references are corrupt records on read', async t => {
   const { store } = await fixture(t);
   const source = await writeEntry(store, 's');

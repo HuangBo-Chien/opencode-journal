@@ -185,7 +185,8 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     if (raw === null) return null;
     const end = raw.indexOf('\n---\n', 4);
     if (!raw.startsWith('---\n') || end < 0) throw Error('CORRUPT_ENTRY');
-    const meta = JSON.parse(raw.slice(4, end));
+    let meta;
+    try { meta = JSON.parse(raw.slice(4, end)); } catch { throw Error('CORRUPT_ENTRY'); } // broken-JSON frontmatter is a corrupt record, never a SyntaxError
     if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw Error('CORRUPT_ENTRY'); // e.g. `null`/`[]` frontmatter, not a TypeError
     const body = raw.slice(end + 5);
     if (meta.version !== 1 || meta.id !== id || meta.projectKey !== key || !Number.isFinite(Date.parse(meta.createdAt))) throw Error('CORRUPT_ENTRY');
