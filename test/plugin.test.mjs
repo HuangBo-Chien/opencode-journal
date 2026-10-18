@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, readdir, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Plugin from '../src/index.mjs';
@@ -11,16 +11,19 @@ async function fixture(t, options = {}) {
   return { root, plugin: await Plugin({ directory: root, worktree: root }, { dataDir: join(root, 'data'), semanticSearch: false, ...options }) };
 }
 const call = async (plugin, name, args = {}, agent = 'lead') => JSON.parse(await plugin.tool[name].execute(args, { agent, sessionID: 'test-session' }));
+const usagePath = (root, key) => join(root, 'data', 'projects', key, 'usage.jsonl');
+const usageLines = async (root, key) => (await readFile(usagePath(root, key), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
 
-test('exactly four journal tools; fixed system note survives writes unchanged', async t => {
+test('exactly seven journal tools; fixed system note survives writes unchanged', async t => {
   const { root, plugin } = await fixture(t);
-  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_read', 'journal_search', 'journal_status', 'journal_write']);
+  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_distill', 'journal_rate', 'journal_read', 'journal_search', 'journal_stats', 'journal_status', 'journal_write']);
   assert.deepEqual(await readdir(root), []); // no startup memory/journal/model initialization
   const before = { system: ['provider'] };
   const hook = plugin['experimental.chat.system.transform'];
   await hook({}, before);
   await hook({}, before);
   assert.equal(before.system.length, 2);
+  assert.match(before.system[1], /After an entry informs work, rate it via journal_rate; ratings never affect ranking\./);
   const write = await call(plugin, 'journal_write', { title: '決策', body: 'worker 上限是並行數，不是任務總數', tags: ['decision'] });
   assert.equal(write.ok, true);
   const after = { system: ['provider'] };
@@ -29,6 +32,7 @@ test('exactly four journal tools; fixed system note survives writes unchanged', 
   const found = await call(plugin, 'journal_search', { query: '並行數' });
   assert.equal(found.hits.length, 1);
   assert.equal((await call(plugin, 'journal_read', { id: write.id })).entry.agent, 'lead');
+  assert.equal((await call(plugin, 'journal_rate', { id: write.id, score: 5 })).recorded, true);
   assert.equal((await call(plugin, 'journal_status')).entriesWithinScan, 1);
 });
 
@@ -46,7 +50,361 @@ test('disabled plugin, strict config and custom writer', async t => {
   assert.deepEqual(await Plugin({}, { enabled: false }), {});
   await assert.rejects(Plugin({}, { memory: true }), /Unknown journal option/);
   await assert.rejects(Plugin({}, { semanticSearch: 'false' }), /Invalid journal option/);
+  await assert.rejects(Plugin({}, { usageTracking: 'no' }), /Invalid journal option/);
   const { plugin } = await fixture(t, { writerAgents: ['custom-lead'] });
   assert.equal((await call(plugin, 'journal_write', { title: 'x', body: 'y' })).ok, false);
   assert.equal((await call(plugin, 'journal_write', { title: 'x', body: 'y' }, 'custom-lead')).ok, true);
+});
+
+test('usageTracking=false omits usage tools and guidance, reports disabled without replaying', async t => {
+  const { root, plugin } = await fixture(t, { usageTracking: false });
+  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_distill', 'journal_read', 'journal_search', 'journal_status', 'journal_write']);
+  const out = { system: [] };
+  await plugin['experimental.chat.system.transform']({}, out);
+  assert.ok(!out.system[0].includes('journal_rate'));
+  const { projectKey } = await call(plugin, 'journal_status');
+  await mkdir(join(root, 'data', 'projects', projectKey), { recursive: true });
+  await writeFile(usagePath(root, projectKey), JSON.stringify({ t: 'rate', id: 'a'.repeat(64), layer: 'entries', score: 5, sid: 's1', ts: '2026-10-17T00:00:00.000Z' }) + '\n');
+  const status = await call(plugin, 'journal_status');
+  assert.deepEqual({ usageTracking: status.usageTracking, usageEvents: status.usageEvents, usageCoverage: status.usageCoverage },
+    { usageTracking: false, usageEvents: null, usageCoverage: null });
+  const control = await Plugin({ directory: root, worktree: root }, { dataDir: join(root, 'data'), semanticSearch: false });
+  const seen = await call(control, 'journal_status'); // the seeded log is legible: an enabled tracker reports it
+  assert.equal(seen.usageTracking, true);
+  assert.equal(seen.usageEvents, 1);
+  assert.deepEqual(seen.usageCoverage, { replayed: 1, truncated: false, filesConsidered: 1 });
+});
+
+test('journal_rate records host context; any agent may rate; opinions are last-wins per (sid, agent)', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'decision', body: 'usage signals are observational' });
+  const first = await call(plugin, 'journal_rate', { id: write.id, score: 4 });
+  assert.equal(first.ok, true);
+  assert.equal(first.recorded, true);
+  assert.equal(first.summary.projectKey, write.projectKey);
+  assert.equal(first.summary.layer, 'entries');
+  assert.equal(first.summary.id, write.id);
+  assert.deepEqual(first.summary.ratings, { count: 1, avg: 4, last: { score: 4, agent: 'lead', ts: first.summary.ratings.last.ts } });
+  assert.deepEqual(first.coverage, { replayed: 1, truncated: false, filesConsidered: 1 });
+  const [line] = await usageLines(root, write.projectKey);
+  assert.deepEqual([line.t, line.id, line.layer, line.score, line.sid, line.agent], ['rate', write.id, 'entries', 4, 'test-session', 'lead']);
+  const revision = await call(plugin, 'journal_rate', { id: write.id, score: 2 });
+  assert.equal(revision.summary.ratings.count, 1); // same (sid, agent): an opinion update, not a new data point
+  assert.equal(revision.summary.ratings.avg, 2);
+  assert.equal(revision.summary.ratings.last.score, 2);
+  const researcher = await call(plugin, 'journal_rate', { id: write.id, score: 2 }, 'researcher');
+  assert.equal(researcher.ok, true);
+  assert.equal(researcher.summary.ratings.count, 2);
+  const update = await call(plugin, 'journal_rate', { id: write.id, score: 5 }, 'researcher');
+  assert.equal(update.summary.ratings.count, 2);
+  assert.equal(update.summary.ratings.avg, 3.5);
+  assert.equal(update.summary.ratings.last.score, 5);
+  assert.equal(update.summary.ratings.last.agent, 'researcher');
+  assert.equal((await call(plugin, 'journal_rate', { id: write.id, score: 1 })).recorded, true); // score lower bound accepted
+});
+
+test('journal_rate fails explicitly for missing, corrupt or invalid targets without recording', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y' });
+  const missing = await call(plugin, 'journal_rate', { id: 'f'.repeat(64), score: 3 });
+  assert.deepEqual(missing, { ok: false, code: 'JOURNAL_NOT_FOUND' });
+  assert.equal('recorded' in missing, false);
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 3, layer: 'wiki' }), { ok: false, code: 'INVALID_LAYER' });
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 9 }), { ok: false, code: 'INVALID_SCORE' });
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 2.5 }), { ok: false, code: 'INVALID_SCORE' });
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: 'not-hex', score: 3 }), { ok: false, code: 'INVALID_ID' });
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 3, projectKey: 'not-hex' }), { ok: false, code: 'INVALID_PROJECT' });
+  assert.equal(await readFile(usagePath(root, write.projectKey), 'utf8').catch(e => e.code), 'ENOENT'); // nothing appended
+  await writeFile(join(root, 'data', 'projects', write.projectKey, 'entries', `${write.id}.md`), 'corrupt');
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 3 }), { ok: false, code: 'CORRUPT_ENTRY' });
+});
+
+test('journal_rate with explicit projectKey records the event under the target project', async t => {
+  const { root, plugin } = await fixture(t);
+  const otherRoot = await mkdtemp(join(tmpdir(), 'opencode-journal-other-'));
+  t.after(() => rm(otherRoot, { force: true, recursive: true }));
+  const other = await Plugin({ directory: otherRoot, worktree: otherRoot }, { dataDir: join(root, 'data'), semanticSearch: false });
+  const write = await call(other, 'journal_write', { title: 'other project', body: 'entry' });
+  const rated = await call(plugin, 'journal_rate', { id: write.id, projectKey: write.projectKey, score: 5 });
+  assert.equal(rated.ok, true);
+  assert.equal(rated.summary.projectKey, write.projectKey);
+  const [line] = await usageLines(root, write.projectKey);
+  assert.deepEqual([line.id, line.score, line.sid, line.agent], [write.id, 5, 'test-session', 'lead']);
+  const caller = await call(plugin, 'journal_status');
+  assert.notEqual(caller.projectKey, write.projectKey);
+  assert.equal(await readFile(usagePath(root, caller.projectKey), 'utf8').catch(e => e.code), 'ENOENT'); // caller's project untouched
+});
+
+test('journal_stats slices top, reports replay coverage and decision-6 ordering', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'a', body: 'a' });
+  const T1 = '2026-10-17T09:00:00.000Z', T2 = '2026-10-17T12:00:00.000Z';
+  const ID_A = 'a'.repeat(64), ID_B = 'b'.repeat(64), ID_C = 'c'.repeat(64);
+  const hit = (id, sid, ts) => JSON.stringify({ t: 'hit', id, layer: 'entries', q: true, sid, ts });
+  await mkdir(join(root, 'data', 'projects', write.projectKey), { recursive: true });
+  await writeFile(usagePath(root, write.projectKey), [
+    hit(ID_A, 's1', T1), hit(ID_A, 's2', T1),
+    hit(ID_B, 's1', T1), hit(ID_B, 's1', T1), hit(ID_B, 's1', T1),
+    hit(ID_C, 's1', T2),
+  ].join('\n') + '\n');
+  const stats = await call(plugin, 'journal_stats', {});
+  assert.equal(stats.top, 20);
+  assert.deepEqual(stats.items.map(i => i.id), [ID_A, ID_B, ID_C]); // distinctSessions desc, then hits desc
+  assert.deepEqual(stats.items[0].ratings, { count: 0, avg: null, last: null });
+  assert.deepEqual(stats.coverage, { replayed: 6, truncated: false, filesConsidered: 1 });
+  const sliced = await call(plugin, 'journal_stats', { top: 2 });
+  assert.equal(sliced.top, 2);
+  assert.deepEqual(sliced.items.map(i => i.id), [ID_A, ID_B]);
+  assert.equal((await call(plugin, 'journal_stats', { top: 1 })).items.length, 1); // top bounds accepted
+  assert.equal((await call(plugin, 'journal_stats', { top: 50 })).items.length, 3);
+  for (const top of [0, 51, 1.5]) assert.deepEqual(await call(plugin, 'journal_stats', { top }), { ok: false, code: 'INVALID_TOP' });
+});
+
+test('journal_stats default top stays 20 across more identities', async t => {
+  const { root, plugin } = await fixture(t);
+  const { projectKey } = await call(plugin, 'journal_status');
+  await mkdir(join(root, 'data', 'projects', projectKey), { recursive: true });
+  const hit = i => JSON.stringify({ t: 'hit', id: (i + 1).toString(16).padStart(64, '0'), layer: 'entries', q: true, sid: 's1', ts: '2026-10-17T00:00:00.000Z' });
+  await writeFile(usagePath(root, projectKey), Array.from({ length: 22 }, (_, i) => hit(i)).join('\n') + '\n');
+  const stats = await call(plugin, 'journal_stats', {});
+  assert.equal(stats.top, 20);
+  assert.equal(stats.items.length, 20);
+  assert.equal(stats.coverage.replayed, 22);
+});
+
+test('journal_status counts replayed usage events with coverage when tracking is enabled', async t => {
+  const { plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'a', body: 'b' });
+  await call(plugin, 'journal_rate', { id: write.id, score: 3 });
+  await call(plugin, 'journal_rate', { id: write.id, score: 4 });
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.usageTracking, true);
+  assert.equal(status.usageEvents, 2);
+  assert.deepEqual(status.usageCoverage, { replayed: 2, truncated: false, filesConsidered: 1 });
+});
+
+test('journal_status discloses TRUNCATED usage coverage when events exceed the replay budget', async t => {
+  const { root, plugin } = await fixture(t);
+  const { projectKey } = await call(plugin, 'journal_status');
+  await mkdir(join(root, 'data', 'projects', projectKey), { recursive: true });
+  const ID = i => (i + 1).toString(16).padStart(64, '0');
+  const hit = i => JSON.stringify({ t: 'hit', id: ID(i), layer: 'entries', q: true, sid: 's1', ts: '2026-10-17T00:00:00.000Z' });
+  // A rotated generation plus the current log: 20,100 valid events against a 20,000-event budget.
+  await writeFile(join(root, 'data', 'projects', projectKey, 'usage.1.jsonl'), Array.from({ length: 20000 }, (_, i) => hit(i)).join('\n') + '\n');
+  await writeFile(usagePath(root, projectKey), Array.from({ length: 100 }, (_, i) => hit(i)).join('\n') + '\n');
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.usageTracking, true);
+  assert.equal(status.usageCoverage.truncated, true); // the bound is disclosed, never silently implied complete
+  assert.equal(status.usageEvents, 20000); // the replayed count, not the 20,100 lifetime events
+  assert.equal(status.usageCoverage.replayed, 20000);
+  assert.equal(status.usageCoverage.filesConsidered, 2);
+});
+
+test('journal_search records automatic hits with host context; status reports the failure counter', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: '決策', body: 'usage hits are observational 任務修復 signals' });
+  const found = await call(plugin, 'journal_search', { query: '任務修復' });
+  assert.equal(found.ok, true);
+  assert.equal(found.hits.length, 1);
+  const [line] = await usageLines(root, write.projectKey);
+  assert.deepEqual([line.t, line.id, line.layer, line.q, line.sid, line.agent], ['hit', write.id, 'entries', true, 'test-session', 'lead']);
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.hitRecordingFailures, 0);
+  assert.equal(status.usageEvents, 1); // automatic hits replay like any usage event
+  assert.deepEqual(status.usageCoverage, { replayed: 1, truncated: false, filesConsidered: 1 });
+});
+
+test('usageTracking=false plugin records no hits and reports the disabled shape for all usage fields', async t => {
+  const { root, plugin } = await fixture(t, { usageTracking: false });
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y 任務修復' });
+  const found = await call(plugin, 'journal_search', { query: '任務修復' });
+  assert.equal(found.ok, true);
+  assert.equal(found.hits.length, 1);
+  assert.equal(await readFile(usagePath(root, write.projectKey), 'utf8').catch(e => e.code), 'ENOENT');
+  const status = await call(plugin, 'journal_status');
+  assert.deepEqual({ usageTracking: status.usageTracking, usageEvents: status.usageEvents, usageCoverage: status.usageCoverage, hitRecordingFailures: status.hitRecordingFailures },
+    { usageTracking: false, usageEvents: null, usageCoverage: null, hitRecordingFailures: null });
+});
+
+test('automatic hit-recording failure is non-fatal to journal_search and observable via journal_status', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y 任務修復' });
+  await mkdir(join(root, 'data', 'projects', write.projectKey, 'usage.jsonl')); // usage log exists but is unwritable (EISDIR)
+  const found = await call(plugin, 'journal_search', { query: '任務修復' });
+  assert.equal(found.ok, true);
+  assert.equal(found.hits.length, 1);
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.hitRecordingFailures, 1); // degradation observable without failing the search
+  assert.equal(status.usageEvents, 0); // the blocked append left nothing to replay
+});
+
+test('journal_distill role gate: entry writers are not distillers; denials write nothing', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'fact', body: 'raw history' });
+  const knowledgeDir = join(root, 'data', 'projects', write.projectKey, 'knowledge');
+  assert.deepEqual(await call(plugin, 'journal_distill', { title: 'k', body: 'distilled', sources: [write.id] }, 'build'),
+    { ok: false, code: 'JOURNAL_DISTILL_ROLE_DENIED' }); // build writes entries but is no default distiller
+  assert.equal(await readdir(knowledgeDir).catch(e => e.code), 'ENOENT');
+  const missing = await call(plugin, 'journal_distill', { title: 'k', body: 'distilled', sources: ['f'.repeat(64)] });
+  assert.deepEqual(missing, { ok: false, code: 'INVALID_SOURCES' });
+  assert.equal(await readdir(knowledgeDir).catch(e => e.code), 'ENOENT'); // failed validation left no directory at all
+  const distilled = await call(plugin, 'journal_distill', { title: 'k', body: 'distilled', sources: [write.id] });
+  assert.equal(distilled.ok, true);
+  assert.equal(distilled.created, true);
+  assert.equal(distilled.projectKey, write.projectKey);
+  assert.match(distilled.id, /^[a-f0-9]{64}$/);
+  assert.match(await readFile(join(knowledgeDir, `${distilled.id}.md`), 'utf8'), /^---\n\{/);
+});
+
+test('custom distillerAgents replace the default gate', async t => {
+  const { plugin } = await fixture(t, { distillerAgents: ['curator'] });
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y' });
+  assert.deepEqual(await call(plugin, 'journal_distill', { title: 'k', body: 'd', sources: [write.id] }),
+    { ok: false, code: 'JOURNAL_DISTILL_ROLE_DENIED' }); // lead is no longer a distiller
+  assert.equal((await call(plugin, 'journal_distill', { title: 'k', body: 'd', sources: [write.id] }, 'curator')).ok, true);
+});
+
+test('knowledgeLayer=false omits journal_distill only; distillerAgents still validated', async t => {
+  const { plugin } = await fixture(t, { knowledgeLayer: false });
+  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_rate', 'journal_read', 'journal_search', 'journal_stats', 'journal_status', 'journal_write']);
+  await assert.rejects(Plugin({}, { distillerAgents: 'lead' }), /Invalid distillerAgents/);
+  await assert.rejects(Plugin({}, { distillerAgents: ['lead', ''] }), /Invalid distillerAgents/);
+  await assert.rejects(Plugin({}, { distillerAgents: Array.from({ length: 33 }, (_, i) => `agent-${i}`) }), /Invalid distillerAgents/);
+  await assert.rejects(Plugin({}, { knowledgeLayer: 'no' }), /Invalid journal option/);
+  await assert.rejects(Plugin({}, { distillerAgent: ['lead'] }), /Unknown journal option/);
+});
+
+test('journal_search and journal_read expose the knowledge layer end to end', async t => {
+  const { plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'raw fact', body: 'raw alpha history' });
+  const distilled = await call(plugin, 'journal_distill', { title: 'K', body: 'distilled alpha knowledge', sources: [write.id] });
+  const found = await call(plugin, 'journal_search', { query: 'alpha' });
+  assert.deepEqual(found.hits.map(h => [h.id, h.layer]), [[write.id, 'entries']]);
+  const knowledge = await call(plugin, 'journal_search', { query: 'alpha', layer: 'knowledge' });
+  assert.deepEqual(knowledge.hits.map(h => [h.id, h.layer, h.activeStatus]), [[distilled.id, 'knowledge', 'active']]);
+  assert.equal(knowledge.supersessionComplete, true);
+  assert.deepEqual(await call(plugin, 'journal_search', { query: 'alpha', layer: 'wiki' }), { ok: false, code: 'INVALID_LAYER' });
+  assert.deepEqual(await call(plugin, 'journal_search', { query: 'alpha', includeSuperseded: true }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  const read = await call(plugin, 'journal_read', { id: distilled.id, layer: 'knowledge' });
+  assert.equal(read.ok, true);
+  assert.equal(read.layer, 'knowledge');
+  assert.deepEqual(read.entry.sources, [write.id]);
+  assert.deepEqual(read.entry.supersedes, []);
+  assert.deepEqual(await call(plugin, 'journal_read', { id: distilled.id }), { ok: false, code: 'JOURNAL_NOT_FOUND' }); // entries namespace has no such id
+  assert.deepEqual(await call(plugin, 'journal_read', { id: write.id, layer: 'wiki' }), { ok: false, code: 'INVALID_LAYER' });
+  assert.equal((await call(plugin, 'journal_read', { id: write.id })).layer, 'entries');
+});
+
+test('journal_rate rates knowledge via the knowledge layer; corrupt and missing targets fail explicitly', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'raw', body: 'fact' });
+  const distilled = await call(plugin, 'journal_distill', { title: 'K', body: 'distilled', sources: [write.id] });
+  const rated = await call(plugin, 'journal_rate', { id: distilled.id, layer: 'knowledge', score: 5 });
+  assert.equal(rated.recorded, true);
+  assert.equal(rated.summary.layer, 'knowledge');
+  assert.equal(rated.summary.id, distilled.id);
+  const [line] = await usageLines(root, write.projectKey);
+  assert.deepEqual([line.t, line.id, line.layer, line.score], ['rate', distilled.id, 'knowledge', 5]);
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: 'f'.repeat(64), layer: 'knowledge', score: 3 }), { ok: false, code: 'JOURNAL_NOT_FOUND' });
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: distilled.id, layer: 'wiki', score: 3 }), { ok: false, code: 'INVALID_LAYER' });
+  await writeFile(join(root, 'data', 'projects', write.projectKey, 'knowledge', `${distilled.id}.md`), 'corrupt');
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: distilled.id, layer: 'knowledge', score: 3 }), { ok: false, code: 'CORRUPT_ENTRY' });
+});
+
+test('journal_status reports the knowledge scan and its coverage when the layer is enabled', async t => {
+  const { root, plugin } = await fixture(t);
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y' });
+  const empty = await call(plugin, 'journal_status');
+  assert.equal(empty.knowledgeWithinScan, 0);
+  assert.deepEqual(empty.knowledgeScan, { inspected: 0, bytes: 0, corrupt: 0, truncated: false });
+  await call(plugin, 'journal_distill', { title: 'K', body: 'd', sources: [write.id] });
+  await writeFile(join(root, 'data', 'projects', write.projectKey, 'knowledge', `${'d'.repeat(64)}.md`), 'corrupt');
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.knowledgeWithinScan, 1);
+  assert.equal(status.knowledgeScan.corrupt, 1);
+  assert.deepEqual(Object.keys(status.knowledgeScan).sort(), ['bytes', 'corrupt', 'inspected', 'truncated']);
+});
+
+test('knowledgeLayer=false omits layer args; direct execute gets INVALID_LAYER_OPTION', async t => {
+  const { plugin } = await fixture(t, { knowledgeLayer: false });
+  assert.equal('layer' in plugin.tool.journal_read.args, false);
+  assert.equal('layer' in plugin.tool.journal_search.args, false);
+  assert.equal('includeSuperseded' in plugin.tool.journal_search.args, false);
+  assert.equal('layer' in plugin.tool.journal_rate.args, false);
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y alpha' });
+  assert.deepEqual(await call(plugin, 'journal_read', { id: write.id, layer: 'entries' }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  assert.deepEqual(await call(plugin, 'journal_search', { query: 'alpha', layer: 'knowledge' }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  assert.deepEqual(await call(plugin, 'journal_search', { query: 'alpha', includeSuperseded: false }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  assert.deepEqual(await call(plugin, 'journal_rate', { id: write.id, score: 3, layer: 'entries' }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  assert.equal((await call(plugin, 'journal_search', { query: 'alpha' })).hits.length, 1); // the entries surface still works
+  assert.equal((await call(plugin, 'journal_read', { id: write.id })).entry.title, 'x');
+});
+
+test('knowledgeLayer=false journal_stats returns entries-layer groups only', async t => {
+  const { root, plugin } = await fixture(t, { knowledgeLayer: false });
+  const { projectKey } = await call(plugin, 'journal_status');
+  await mkdir(join(root, 'data', 'projects', projectKey), { recursive: true });
+  const id = 'a'.repeat(64);
+  await writeFile(usagePath(root, projectKey), [
+    JSON.stringify({ t: 'rate', id, layer: 'entries', score: 5, sid: 's1', ts: '2026-10-17T00:00:00.000Z' }),
+    JSON.stringify({ t: 'rate', id, layer: 'knowledge', score: 1, sid: 's1', ts: '2026-10-17T00:00:00.000Z' }),
+  ].join('\n') + '\n');
+  const stats = await call(plugin, 'journal_stats', {});
+  assert.deepEqual(stats.items.map(i => i.layer), ['entries']);
+  assert.equal(stats.items[0].ratings.avg, 5); // the knowledge rating is filtered, not folded in
+  assert.equal(stats.coverage.replayed, 2); // replay coverage stays honest
+  const control = await Plugin({ directory: root, worktree: root }, { dataDir: join(root, 'data'), semanticSearch: false });
+  assert.equal((await call(control, 'journal_stats', {})).items.length, 2); // an enabled control sees both layers
+});
+
+test('knowledgeLayer=false journal_status skips the knowledge scan and reports nulls', async t => {
+  const { root, plugin } = await fixture(t, { knowledgeLayer: false });
+  const { projectKey } = await call(plugin, 'journal_status');
+  const knowledge = join(root, 'data', 'projects', projectKey, 'knowledge');
+  await mkdir(knowledge, { recursive: true });
+  await writeFile(join(knowledge, `${'d'.repeat(64)}.md`), 'corrupt'); // a scan would count it as corrupt; nulls prove none ran
+  const status = await call(plugin, 'journal_status');
+  assert.equal(status.knowledgeWithinScan, null);
+  assert.equal(status.knowledgeScan, null);
+});
+
+test('both switches off: body-only NOTE, double-null disabled status, exactly the original four tools', async t => {
+  const { plugin } = await fixture(t, { usageTracking: false, knowledgeLayer: false });
+  assert.deepEqual(Object.keys(plugin.tool).sort(), ['journal_read', 'journal_search', 'journal_status', 'journal_write']);
+  const out = { system: [] };
+  await plugin['experimental.chat.system.transform']({}, out);
+  assert.ok(out.system[0].includes('Journal tools provide historical records')); // NOTE is body-only
+  assert.ok(!out.system[0].includes('journal_rate'));
+  assert.ok(!out.system[0].includes('layer=knowledge'));
+  const status = await call(plugin, 'journal_status');
+  assert.deepEqual({
+    usageTracking: status.usageTracking, usageEvents: status.usageEvents, usageCoverage: status.usageCoverage,
+    knowledgeWithinScan: status.knowledgeWithinScan, knowledgeScan: status.knowledgeScan,
+    hitRecordingFailures: status.hitRecordingFailures,
+  }, {
+    usageTracking: false, usageEvents: null, usageCoverage: null,
+    knowledgeWithinScan: null, knowledgeScan: null,
+    hitRecordingFailures: null,
+  });
+});
+
+test('NOTE composes from the enabled feature set with constant bytes', async t => {
+  const enabled = await fixture(t);
+  const out = { system: [] };
+  await enabled.plugin['experimental.chat.system.transform']({}, out);
+  assert.ok(out.system[0].includes('After an entry informs work, rate it via journal_rate; ratings never affect ranking.'));
+  assert.ok(out.system[0].includes('knowledge (layer=knowledge) is derived and lossy — verify against its sources for critical decisions.'));
+  const again = { system: [] };
+  await enabled.plugin['experimental.chat.system.transform']({}, again);
+  assert.equal(again.system[0], out.system[0]);
+  const knowledgeOff = await fixture(t, { knowledgeLayer: false });
+  const withoutKnowledge = { system: [] };
+  await knowledgeOff.plugin['experimental.chat.system.transform']({}, withoutKnowledge);
+  assert.ok(!withoutKnowledge.system[0].includes('layer=knowledge'));
+  assert.ok(withoutKnowledge.system[0].includes('journal_rate')); // the usage sentence is independent of the knowledge switch
+  const usageOff = await fixture(t, { usageTracking: false });
+  const withoutUsage = { system: [] };
+  await usageOff.plugin['experimental.chat.system.transform']({}, withoutUsage);
+  assert.ok(!withoutUsage.system[0].includes('journal_rate'));
+  assert.ok(withoutUsage.system[0].includes('layer=knowledge'));
 });

@@ -27,8 +27,20 @@ function list(value) {
   if (!Array.isArray(value) || value.length > 32 || value.some(v => typeof v !== 'string' || !v.length || v.length > 512)) throw Error('INVALID_FILTER');
   return value;
 }
-export function createSearch({ store, provider = createProvider(), semanticSearch = true }) {
-  let degraded = false, lastMode = null;
+// Replacement state derives from the FULL scanned knowledge set, independently of query
+// filters and pagination: a replacement excluded by tags, dates or page bounds still keeps
+// its predecessor superseded, and chains keep older records superseded transitively.
+// Derivation is complete only when the scan neither truncated nor skipped corrupt records.
+// Identities are composite "<projectKey> <id>" keys: an edge marks the identity in its
+// owner's project only, so scope=all never leaks replacement state across projects. Both
+// parts are 64-hex, so the space separator cannot occur inside either.
+function deriveSupersession(scan) {
+  const supersededKeys = new Set();
+  for (const record of scan.entries) for (const id of record.supersedes ?? []) supersededKeys.add(`${record.projectKey} ${id}`);
+  return { supersededKeys, complete: !scan.truncated && scan.corrupt === 0 };
+}
+export function createSearch({ store, provider = createProvider(), semanticSearch = true, usageTracking = true }) {
+  let degraded = false, lastMode = null, hitRecordingFailures = 0;
   let queue = Promise.resolve();
   // Serialize semantic operations for this instance: bounded CPU and no duplicate
   // sidecar writes during concurrent tool calls. Entry writes do not wait on it.
@@ -37,17 +49,27 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
     queue = next.catch(() => {});
     return next;
   }
-  async function search(args = {}) {
+  async function search(args = {}, context) {
     const limit = args.limit ?? 5, offset = args.offset ?? 0;
     if (!Number.isInteger(limit) || limit < 1 || limit > 50 || !Number.isInteger(offset) || offset < 0 || offset > 2000) throw Error('INVALID_PAGINATION');
+    const layer = args.layer ?? 'entries';
+    if (layer !== 'entries' && layer !== 'knowledge') throw Error('INVALID_LAYER');
+    if (args.includeSuperseded !== undefined && (layer !== 'knowledge' || typeof args.includeSuperseded !== 'boolean')) throw Error('INVALID_LAYER_OPTION');
+    const includeSuperseded = layer === 'knowledge' && args.includeSuperseded === true;
     const query = args.query === undefined ? undefined : text(args.query, 'QUERY', 2000);
     const tags = list(args.tags), files = list(args.files), after = date(args.after), before = date(args.before);
     if (after !== undefined && before !== undefined && after > before) throw Error('INVALID_DATE_RANGE');
-    const scan = await store.scan({ scope: args.scope ?? 'project' });
-    const entries = scan.entries.filter(e => tags.every(t => e.tags.includes(t))
+    // The two layers are never mixed in one result set: layer routes the scan target itself.
+    const scan = await store.scan({ scope: args.scope ?? 'project', layer });
+    const supersession = layer === 'knowledge' ? deriveSupersession(scan) : null;
+    let entries = scan.entries.filter(e => tags.every(t => e.tags.includes(t))
       && (!files.length || files.some(f => e.files.includes(f)))
       && (after === undefined || Date.parse(e.createdAt) >= after)
       && (before === undefined || Date.parse(e.createdAt) <= before));
+    // Supersession is a filter, never a ranking input. Records known superseded from
+    // observed replacement edges drop out before ranking and pagination — even when
+    // derivation is incomplete, an observed edge still excludes its predecessor.
+    if (supersession && !includeSuperseded) entries = entries.filter(e => !supersession.supersededKeys.has(`${e.projectKey} ${e.id}`));
     let mode = query === undefined ? 'metadata' : 'text-fallback';
     const semanticCandidates = Math.min(entries.length, 64);
     let ranked = entries.map(entry => ({ entry, score: query === undefined ? 0 : lexical(entry, query) }));
@@ -62,7 +84,8 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
           const results = ordered.slice(64).map(r => ({ ...r, score: r.score * 0.2 }));
           for (const { entry } of ordered.slice(0, 64)) {
             const source = `${entry.title}\n${entry.body}`, digest = hash(source);
-            const cached = await store.readIndex(entry.projectKey, entry.id);
+            // Sidecars resolve in the layer's own namespace: entry and knowledge ids collide.
+            const cached = await store.readIndex(entry.projectKey, entry.id, layer);
             let v;
             if (cached?.space === space && cached.digest === digest) {
               try { v = vector(cached.vector); if (v.length !== q.length) v = undefined; } catch { /* rebuild */ }
@@ -70,7 +93,7 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
             if (!v) {
               v = vector(await provider.embed(source));
               if (v.length !== q.length) throw Error('VECTOR_DIMENSION_MISMATCH');
-              await store.writeIndex(entry.projectKey, entry.id, { space, digest, vector: v });
+              await store.writeIndex(entry.projectKey, entry.id, { space, digest, vector: v }, layer);
             }
             results.push({ entry, score: similarity(q, v) + 0.2 * lexical(entry, query) });
           }
@@ -81,15 +104,31 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
     }
     ranked = ranked.filter(r => query === undefined || r.score > 0);
     ranked.sort((a, b) => b.score - a.score || b.entry.createdAt.localeCompare(a.entry.createdAt) || a.entry.id.localeCompare(b.entry.id));
+    // Incomplete derivation downgrades every knowledge hit to unknown: candidates may be
+    // returned, but nothing is claimed confirmed active (decision 9).
+    const statusOf = e => !supersession.complete ? 'unknown' : supersession.supersededKeys.has(`${e.projectKey} ${e.id}`) ? 'superseded' : 'active';
     const hits = ranked.slice(offset, offset + limit).map(({ entry: e, score }) => ({
-      id: e.id, projectKey: e.projectKey, title: e.title, createdAt: e.createdAt,
+      id: e.id, projectKey: e.projectKey, layer, title: e.title, createdAt: e.createdAt,
       tags: e.tags, files: e.files, score: Number(score.toFixed(6)),
       snippet: e.body.replace(/\s+/g, ' ').slice(0, 240),
+      ...(supersession ? { activeStatus: statusOf(e) } : {}),
     }));
+    if (usageTracking && query !== undefined) {
+      // Automatic hit recording is observational (decision 10): failures are counted per
+      // failed event — not per search — so the magnitude of degradation stays observable in
+      // status() while never failing a search. Runs outside exclusive(): usage appends are
+      // cheap, local and concurrency-safe, so they must never wait behind embedding work.
+      const ctx = context ?? {};
+      for (const hit of hits) {
+        try { await store.appendUsage(hit.projectKey, { t: 'hit', id: hit.id, layer, q: true }, ctx); }
+        catch { hitRecordingFailures++; }
+      }
+    }
     lastMode = mode;
     const { entries: ignored, ...scanInfo } = scan;
     return { mode, degraded, hits, totalWithinScan: ranked.length, nextOffset: offset + hits.length < ranked.length ? offset + hits.length : null, scan: scanInfo,
-      semantic: { considered: mode === 'hybrid' ? semanticCandidates : 0, truncated: mode === 'hybrid' && entries.length > 64 } };
+      semantic: { considered: mode === 'hybrid' ? semanticCandidates : 0, truncated: mode === 'hybrid' && entries.length > 64 },
+      ...(supersession ? { supersessionComplete: supersession.complete } : {}) };
   }
-  return { search, status: () => ({ semanticSearch, embeddingSpace: provider.space, degraded, lastMode }) };
+  return { search, status: () => ({ semanticSearch, embeddingSpace: provider.space, degraded, lastMode, hitRecordingFailures: usageTracking ? hitRecordingFailures : null }) };
 }

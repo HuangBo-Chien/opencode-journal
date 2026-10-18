@@ -26,8 +26,9 @@ Add this entry to the existing **plugin** array (preserve other plugins) in
 The snippet is ONE entry in the array, not a complete configuration file.
 Quit and restart OpenCode. `lead` and `build` can write by default; other
 agents may read subject to their normal tool permissions. Researcher agents
-with `"*": "deny"` need explicit allows for `journal_search`, `journal_read`
-and `journal_status`. The plugin does not rewrite agent permissions.
+with `"*": "deny"` need explicit allows for `journal_search`, `journal_read`,
+`journal_status`, `journal_rate` and `journal_stats`. The plugin does not
+rewrite agent permissions.
 
 Disable/uninstall: remove this plugin-array entry and restart. Historical
 files remain; the plugin never deletes them automatically.
@@ -41,11 +42,32 @@ files remain; the plugin never deletes them automatically.
   new historical event. Store evidence references as text, not imported files.
 - `journal_search`: optional query, scope (`project` default or explicit `all`),
   tags (all match), files (any exact match), after/before (ISO timestamps,
-  inclusive), limit (1–50, default 5), offset. Without query, list newest entries.
-  Results contain short snippets, projectKey and ID; full bodies require read.
-- `journal_read`: id, optional projectKey returned by cross-project search.
-- `journal_status`: projectKey, storage location, bounded entry count, index
-  model, last search mode and degradation flag. Does not load an embedding model.
+  inclusive), limit (1–50, default 5), offset, layer (`entries` default or
+  `knowledge`; the layers are never mixed). Without query, list newest entries.
+  Results contain short snippets, projectKey, layer and ID; full bodies require
+  read. Knowledge hits carry `activeStatus` (`active`, `superseded` or
+  `unknown`) and the response reports `supersessionComplete`; superseded
+  knowledge is hidden unless `includeSuperseded` (knowledge layer only).
+- `journal_read`: id, optional projectKey returned by cross-project search,
+  optional layer (default `entries`; `knowledge` reads distilled records,
+  including superseded ones).
+- `journal_rate`: id, score 1–5, optional projectKey and layer. Any agent may
+  rate; it is a reader signal, not write authority. Records host agent and
+  session. The response is the append outcome plus the record's current
+  aggregated summary with replay coverage, or `summaryUnavailable` when summary
+  computation fails after a successful append.
+- `journal_distill`: title, body, sources (1–32 entry IDs resolving in this
+  project), optional supersedes (≤8 knowledge IDs), tags/files/idempotencyKey;
+  idempotent retries compare references too. `distillerAgents` only.
+- `journal_stats`: optional projectKey, top (1–50, default 20). Usage
+  aggregation per (projectKey, layer, id): hits, distinct sessions, ratings and
+  last-seen, to guide explicit distillation. Bounded replay with reported
+  coverage; ordering favors distinct sessions, then hits, recency, layer, ID.
+- `journal_status`: projectKey, storage location, bounded entry and knowledge
+  counts, index model, last search mode, degradation flag, usage replay count
+  with coverage, and the in-memory hit-recording failure counter. Does not load
+  an embedding model; disabled features are reported as disabled without
+  scanning or replaying their data.
 
 Example write:
 
@@ -72,6 +94,10 @@ transcripts, secrets, source dumps and redundant worker entries.
   projects/<sha256-project-key>/
     entries/<sha256-entry-id>.md
     index/<sha256-entry-id>.json
+    knowledge/<sha256-knowledge-id>.md
+    knowledge-index/<sha256-knowledge-id>.json
+    usage.jsonl
+    usage.<n>.jsonl
 ```
 
 Entries are Markdown with JSON-compatible YAML frontmatter. New entries are
@@ -79,6 +105,15 @@ published atomically without replacing existing files (temporary file + hard
 link); use a local filesystem supporting hard links, such as NTFS. Index files
 are replaceable, disposable sidecars, keyed by content and embedding-space
 fingerprints. Back up `entries`; indexes can be rebuilt lazily.
+
+Knowledge records in `knowledge/` share the entry format plus `sources` and
+`supersedes` metadata; `knowledge-index/` holds their vector sidecars in a
+separate namespace. `usage.jsonl` is an append-only, best-effort log of hit and
+rating events; it rotates to `usage.<n>.jsonl` at 1 MB without overwriting
+older logs, and summaries replay newest-first within a bounded budget with
+reported coverage. If rotation repeatedly fails or slots exhaust,
+`usage.jsonl` grows unbounded while reads stay protected by the bounded
+replay; the degradation is observable via coverage.
 
 Default identity hashes the canonical worktree path (case-normalized on
 Windows). Moving a project changes this default identity; old entries remain
@@ -100,6 +135,9 @@ dependency on opencode-loop is required.
 | projectId | unset | Stable explicit project identity; otherwise canonical worktree path |
 | semanticSearch | true | false uses lexical/metadata search without loading a model |
 | writerAgents | `["lead", "build"]` | Agent names authorized by the write tool; `[]` disables writes |
+| usageTracking | true | false omits `journal_rate`/`journal_stats` and automatic hit recording; on-disk usage files are preserved |
+| knowledgeLayer | true | false omits `journal_distill` and the layer/includeSuperseded arguments; on-disk knowledge is preserved |
+| distillerAgents | `["lead"]` | Agent names authorized by the distill tool; `[]` disables distillation |
 
 Unknown options or incorrect types fail initialization rather than silently
 enabling an unexpected mode. The data directory is trusted, user-controlled
@@ -133,6 +171,45 @@ submit secrets. Artifact paths are stored as references and never auto-opened.
   avoids journal-driven prefix changes; it does not guarantee a provider's
   cache hit rate. Installing tools changes the tool list once after restart.
 
+## Usage stats and knowledge layer
+
+- Hits are recorded only for query-driven searches, and only for the returned
+  page (≤ 50 hits). Metadata-only listings record nothing. Repeated hits in one
+  session keep counting; `distinctSessions` is the only per-session
+  deduplicated metric. Events carry host session/agent metadata and land in the
+  target record's project, so cross-project hits are not misattributed.
+- `journal_rate` accepts integers 1–5 from any agent. The latest rating per
+  (session, agent) wins in append order (an opinion update, not a new data
+  point); `count`/`avg` fold those opinions and `ratings.last` carries the
+  newest metadata. Ratings and hits never affect ranking.
+- Usage replay is newest-first and bounded: 20,000 events or 4 MB, whichever
+  comes first, with corrupt or partial bytes counting against the budget.
+  Stats and status report `{replayed, truncated, filesConsidered}` coverage
+  instead of implying lifetime totals. Rotation bounds individual file size
+  (1 MB), not total storage.
+- `journal_distill` requires 1–32 `sources`, each resolving to a valid raw
+  entry in the same project; optional `supersedes` (≤8) must resolve to valid
+  knowledge records. References are set-like (normalized before comparison) and
+  included in the idempotency digest. Superseded records stay immutable and
+  directly readable for audit.
+- Supersession is derived at query time from the bounded knowledge scan; there
+  is no persistent index. Superseded knowledge is filtered out by default;
+  `includeSuperseded` (valid for `layer=knowledge` only, otherwise
+  `INVALID_LAYER_OPTION`) returns it, marked accordingly. Chains and
+  concurrent forks both keep predecessors superseded. When the scan truncates
+  or skips corrupt records, hits are still returned, but every knowledge hit
+  carries `activeStatus: "unknown"` and `supersessionComplete: false`;
+  observed replacements are still filtered before pagination.
+- Automatic hit-recording failures never fail a search; they are counted in
+  memory and reported by `journal_status`. New safe error codes:
+  `INVALID_SOURCES`, `INVALID_SUPERSEDES`, `INVALID_LAYER_OPTION`,
+  `JOURNAL_DISTILL_ROLE_DENIED`.
+- When enabled, the constant system NOTE gains two sentences: rate entries
+  that informed work via `journal_rate` (ratings never affect ranking), and
+  treat knowledge as derived and lossy, verified against its sources for
+  critical decisions. Distillation is never automatic; promoting entries to
+  knowledge is always an explicit `journal_distill` call.
+
 ## Development and verification
 
 ```powershell
@@ -149,8 +226,10 @@ Automated tests use temporary stores and fake embeddings; they do not download
 models or touch real journals. They cover concurrent append/idempotency,
 isolation, relocation identity, Chinese lookup, filters, corrupt records,
 invalid vectors, stale sidecars, fallback, chunk coverage, write authorization,
-constant system context and bounded scans. The smoke script separately checks
-real Chinese semantic ranking.
+constant system context and bounded scans, plus usage events, rating
+aggregation, stats coverage and ordering, log rotation, supersession, reference
+validation and the knowledge layer. The suite has grown to 91 automated tests.
+The smoke script separately checks real Chinese semantic ranking.
 
 Initial validation on this machine: 11 automated tests passed; the pinned local
 model ranked a related Chinese session-policy entry above an unrelated recipe
