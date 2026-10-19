@@ -165,10 +165,10 @@ test('scan truncation downgrades statuses to unknown and keeps observed exclusio
   // The store's real truncation path, entered with tiny bounds through the store API.
   const original = store.scan.bind(store);
   t.mock.method(store, 'scan', args => original({ ...args, maxEntries: 2 }));
-  const order = (await readdir(knowledgeDir(store))).filter(n => n.endsWith('.md')).map(n => n.slice(0, -3));
+  const order = (await readdir(knowledgeDir(store))).filter(n => n.endsWith('.md')).map(n => n.slice(0, -3)).sort();
   const found = await knowledgeSearch(store);
   assert.equal(found.supersessionComplete, false);
-  const scanned = order.slice(0, 2); // the scan inspects directory order up to maxEntries
+  const scanned = order.slice(0, 2); // the scan inspects name-sorted order up to maxEntries
   const observedSuperseded = new Set(records.filter(r => scanned.includes(r.id)).flatMap(r => r.supersedes));
   const expected = scanned.filter(id => !observedSuperseded.has(id)); // observed edges still exclude
   assert.deepEqual(ids(found.hits).sort(), expected.sort());

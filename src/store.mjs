@@ -100,6 +100,9 @@ async function directoryItems(dir, max) {
       items.push(item);
     }
   } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  // Directory order is OS/filesystem-dependent (NTFS alphabetical, ext4 hash order); sort so
+  // bounded scans truncate to the same subset on every machine and tests can predict it.
+  items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return { items, truncated };
 }
 function parseUsageLine(line) {
