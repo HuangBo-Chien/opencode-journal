@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, writeFile, readFile, appendFile, open, link, unlink, rename, realpath, lstat, opendir } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, open, link, unlink, rename, realpath, lstat, opendir } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { homedir } from 'node:os';
+import lockfile from 'proper-lockfile';
 
 export const hash = value => createHash('sha256').update(value).digest('hex');
 const ID = /^[a-f0-9]{64}$/;
@@ -126,14 +127,40 @@ async function readTail(file, size, budget) {
     const length = Math.min(size, budget);
     const buffer = Buffer.alloc(length);
     const { bytesRead } = await handle.read(buffer, 0, length, size - length);
-    return { text: buffer.toString('utf8', 0, bytesRead), headSkipped: bytesRead < size };
+    return { text: buffer.toString('utf8', 0, bytesRead), bytesRead, headSkipped: length < size };
   } finally { await handle.close(); }
 }
-// Rotation claims the next free slot exclusively (wx), then atomically renames the log into that
-// claim, so concurrent rotators archive exactly once and never overwrite an existing log.
-async function rotateUsage(dir) {
+// Append, rotation and replay share a cross-process lock: reserving archive names alone
+// cannot order renames or prevent an already-open appender from writing to an old generation.
+// A heartbeat lets another process recover a crash-abandoned lock after 30 seconds.
+async function withUsageLock(dir, operation) {
+  let compromised;
+  const release = await lockfile.lock(dir, {
+    lockfilePath: join(dir, 'usage.lock'),
+    stale: 30000, update: 10000,
+    retries: { retries: 100, factor: 1.2, minTimeout: 10, maxTimeout: 50, randomize: true },
+    onCompromised: error => { compromised = error; }, // never crash the host for observational data
+  });
+  const assertHeld = () => { if (compromised) throw compromised; };
+  try { return await operation(assertHeld); }
+  finally {
+    // Cleanup failure must not turn a completed append into a retryable write failure.
+    // An abandoned lock expires under the same stale-lock policy.
+    await release().catch(() => {});
+  }
+}
+// Called under the usage lock. Always advance beyond the highest generation: filling a
+// deleted/failed reservation's hole would place newer events before existing older logs.
+async function rotateUsage(dir, assertHeld) {
   const current = join(dir, 'usage.jsonl');
-  for (let n = 1; n < 10000; n++) {
+  const listed = await directoryItems(dir, 10000);
+  if (listed.truncated) return null; // cannot safely choose a generation from a partial listing
+  let newest = 0;
+  for (const item of listed.items) {
+    const match = /^usage\.(\d+)\.jsonl$/.exec(item.name);
+    if (match) newest = Math.max(newest, Number(match[1]));
+  }
+  for (let n = newest + 1; Number.isSafeInteger(n); n++) {
     const target = join(dir, `usage.${n}.jsonl`);
     try {
       const claim = await open(target, 'wx', 0o600);
@@ -144,6 +171,7 @@ async function rotateUsage(dir) {
       throw e;
     }
     try {
+      assertHeld();
       await rename(current, target); // replaces only our own empty claim
       return target;
     } catch (e) {
@@ -193,12 +221,19 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw Error('CORRUPT_ENTRY'); // e.g. `null`/`[]` frontmatter, not a TypeError
     const body = raw.slice(end + 5);
     if (meta.version !== 1 || meta.id !== id || meta.projectKey !== key || !Number.isFinite(Date.parse(meta.createdAt))) throw Error('CORRUPT_ENTRY');
-    if (layer === 'knowledge') {
-      const { sources, supersedes, ...rest } = meta;
-      knowledgeContent({ ...rest, body });
-      return { ...rest, body, ...storedReferences(meta) };
+    try {
+      if (layer === 'knowledge') {
+        const { sources, supersedes, ...rest } = meta;
+        knowledgeContent({ ...rest, body });
+        return { ...rest, body, ...storedReferences(meta) };
+      }
+      validateInput({ ...meta, body });
+    } catch (error) {
+      // These fields came from disk, not this tool call. Preserve unexpected I/O or
+      // programming errors, but classify invalid stored content as a corrupt record.
+      if (/^INVALID_(TITLE|BODY|TAGS|FILES|ARTIFACTS|INPUT)$/.test(error.message)) throw Error('CORRUPT_ENTRY');
+      throw error;
     }
-    validateInput({ ...meta, body });
     return { ...meta, body };
   }
   async function read(id, key = projectKey) { return readRecord(id, key, 'entries'); }
@@ -286,13 +321,15 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
       truncated ||= found.truncated;
       for (const item of found.items) {
         if (++inspected > maxEntries || bytes >= maxBytes) { truncated = true; break outer; }
-        if (!item.isFile() || !/^[a-f0-9]{64}\.md$/.test(item.name)) continue;
+        if (!/^[a-f0-9]{64}\.md$/.test(item.name)) continue;
+        if (!item.isFile()) { corrupt++; continue; }
         try {
           const size = (await lstat(join(dir, item.name))).size;
           if (bytes + size > maxBytes) { truncated = true; break outer; }
           bytes += size;
           const record = await readRecord(item.name.slice(0, -3), key, layer);
           if (record) entries.push(record);
+          else corrupt++; // disappeared after enumeration: replacement state is incomplete
         } catch { corrupt++; }
       }
     }
@@ -336,17 +373,49 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     const dir = await projectPath(key);
     await safeDirectory(projects);
     await safeDirectory(dir);
-    const file = join(dir, 'usage.jsonl');
-    try { if ((await lstat(file)).isSymbolicLink()) throw Error('SYMLINK_DIRECTORY'); }
-    catch (e) { if (e.code !== 'ENOENT') throw e; }
-    await appendFile(file, `${JSON.stringify(record)}\n`, { flag: 'a', mode: 0o600 });
-    // Rotation is best-effort housekeeping: never fail the call once the event is durably appended (decision 11).
-    try { if ((await lstat(file)).size > MAX_USAGE_BYTES) await rotateUsage(dir); } catch {}
-    return record;
+    return withUsageLock(dir, async assertHeld => {
+      const file = join(dir, 'usage.jsonl');
+      try {
+        const stat = await lstat(file);
+        if (stat.isSymbolicLink()) throw Error('SYMLINK_DIRECTORY');
+        if (!stat.isFile()) throw Error('INVALID_USAGE_FILE');
+      } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      const handle = await open(file, 'a+', 0o600);
+      let appended = false;
+      try {
+        const { size } = await handle.stat();
+        let prefix = '';
+        if (size) {
+          const tail = Buffer.alloc(1);
+          await handle.read(tail, 0, 1, size - 1);
+          if (tail[0] !== 10) prefix = '\n'; // separate a crash-truncated tail from the new event
+        }
+        assertHeld();
+        await handle.appendFile(`${prefix}${JSON.stringify(record)}\n`);
+        appended = true;
+      } finally {
+        try { await handle.close(); } catch (error) { if (!appended) throw error; }
+      }
+      // Rotation is best-effort housekeeping: never fail once the event is appended (decision 11).
+      try { if ((await lstat(file)).size > MAX_USAGE_BYTES) await rotateUsage(dir, assertHeld); } catch {}
+      return record;
+    });
   }
   // Events are returned in append order (oldest→newest) so consumers fold last-wins in one pass.
   async function readUsage(key, { maxEvents = 20000, maxBytes = 4 * 1024 * 1024 } = {}) {
     const dir = await projectPath(key);
+    try { await lstat(dir); }
+    catch (error) {
+      if (error.code === 'ENOENT') return { events: [], coverage: { replayed: 0, truncated: false, filesConsidered: 0 } };
+      throw error;
+    }
+    return withUsageLock(dir, async assertHeld => {
+      const result = await replayUsage(dir, maxEvents, maxBytes);
+      assertHeld();
+      return result;
+    });
+  }
+  async function replayUsage(dir, maxEvents, maxBytes) {
     const found = await directoryItems(dir, 4096);
     const generations = [];
     for (const item of found.items) {
@@ -360,25 +429,28 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     let filesConsidered = 0;
     outer: for (const name of ['usage.jsonl', ...generations.map(n => `usage.${n}.jsonl`)]) {
       const file = join(dir, name);
-      let text = '', headSkipped = false;
+      let text = '', headSkipped = false, bytesRead = 0;
       try {
         const stat = await lstat(file);
         if (!stat.isFile() || stat.isSymbolicLink()) continue;
         // Tail-read within the REMAINING budget: total physical inspection stays ≤ maxBytes, not per-file.
-        ({ text, headSkipped } = await readTail(file, stat.size, maxBytes - bytes));
+        ({ text, headSkipped, bytesRead } = await readTail(file, stat.size, maxBytes - bytes));
       } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
       filesConsidered++;
+      bytes += bytesRead; // physical bytes, not UTF-8 re-encoding of possibly split characters
       truncated ||= headSkipped;
       const lines = text.split('\n');
+      // If the byte budget cuts into a line, its suffix is not a complete JSONL event,
+      // even if that suffix happens to parse as valid JSON. All its bytes still count.
+      if (headSkipped) lines.shift();
       if (text.endsWith('\n')) lines.pop();
-      else if (lines.length) bytes += Buffer.byteLength(lines.pop()); // trailing partial write: never an event, bytes still count
+      else lines.pop(); // trailing partial write: never an event
       for (let i = lines.length - 1; i >= 0; i--) {
-        const cost = Buffer.byteLength(lines[i]) + 1;
-        if (events.length >= maxEvents || bytes + cost > maxBytes) { truncated = true; break outer; }
-        bytes += cost;
+        if (events.length >= maxEvents) { truncated = true; break outer; }
         const parsed = parseUsageLine(lines[i]);
         if (parsed) events.push(parsed);
       }
+      if (headSkipped) break; // the newest file already exhausted the byte budget
     }
     events.reverse();
     return { events, coverage: { replayed: events.length, truncated, filesConsidered } };
@@ -401,7 +473,7 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
         // Agent identity coerces exactly like lastRate: a tampered non-string agent must
         // never stringify into the same opinion key as its string spelling.
         const agent = typeof event.agent === 'string' ? event.agent : null;
-        if (session !== null) record.opinions.set(`${session}\u0000${agent}`, event.score);
+        if (session !== null) record.opinions.set(JSON.stringify([session, agent]), event.score);
         else record.unattributed.push(event.score); // a rating without a session id stands as its own opinion
         record.lastRate = { score: event.score, agent, ts: typeof event.ts === 'string' ? event.ts : null };
       }
@@ -445,13 +517,13 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
       try {
         const { items, coverage } = await store.usageSummary(key);
         const summary = items.find(item => item.layer === layer && item.id === id) ?? null;
-        // A durably appended event can still be invisible to replay (e.g. a crash-truncated tail
-        // glues onto the next append): any null summary carries summaryUnavailable, never a silent absence.
+        // Other writers can advance the log between append and summary, placing this record
+        // outside bounded replay coverage. A null summary is explicitly unavailable.
         if (summary === null) return { recorded: true, summary: null, summaryUnavailable: true, coverage };
         return { recorded: true, summary, coverage };
       } catch {
         // Decision 11: the swallow is intentionally total — any post-append summary-completion
-        // failure degrades to summaryUnavailable; the durable append alone defines success.
+        // failure degrades to summaryUnavailable; the completed append alone defines success.
         return { recorded: true, summary: null, summaryUnavailable: true };
       }
     },

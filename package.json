@@ -8,6 +8,6 @@
   "files": ["src", "README.md", "NOTICE.md"],
   "engines": {"node": ">=22"},
   "scripts": {"test": "node --test", "check": "node --check src/index.mjs && node --check src/store.mjs && node --check src/search.mjs"},
-  "dependencies": {"@opencode-ai/plugin": "1.18.31"},
+  "dependencies": {"@opencode-ai/plugin": "1.18.31", "proper-lockfile": "4.1.2"},
   "optionalDependencies": {"@huggingface/transformers": "4.3.0"}
 }

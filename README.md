@@ -104,16 +104,27 @@ Entries are Markdown with JSON-compatible YAML frontmatter. New entries are
 published atomically without replacing existing files (temporary file + hard
 link); use a local filesystem supporting hard links, such as NTFS. Index files
 are replaceable, disposable sidecars, keyed by content and embedding-space
-fingerprints. Back up `entries`; indexes can be rebuilt lazily.
+fingerprints. Back up `entries` and `knowledge`; indexes can be rebuilt lazily.
 
 Knowledge records in `knowledge/` share the entry format plus `sources` and
 `supersedes` metadata; `knowledge-index/` holds their vector sidecars in a
 separate namespace. `usage.jsonl` is an append-only, best-effort log of hit and
 rating events; it rotates to `usage.<n>.jsonl` at 1 MB without overwriting
 older logs, and summaries replay newest-first within a bounded budget with
-reported coverage. If rotation repeatedly fails or slots exhaust,
-`usage.jsonl` grows unbounded while reads stay protected by the bounded
-replay; the degradation is observable via coverage.
+reported coverage. Append, rotation and replay snapshots share a transient
+`usage.lock/` directory, managed by `proper-lockfile`, so independent processes
+cannot reorder generations or count the same events twice during rotation.
+Archive generations always advance past the highest existing number, even
+when older logs are missing. A crash-abandoned lock can be recovered after
+30 seconds; contention retries are bounded, and automatic recording failures
+remain observable through the status counter. A partial trailing line is
+separated before the next event is appended so it cannot swallow that event.
+After updating dependencies with `npm ci`, restart all OpenCode processes
+using this store so every writer participates in the same locking protocol.
+
+If rotation repeatedly fails or its bounded directory listing is incomplete,
+`usage.jsonl` can grow beyond 1 MB while replay stays byte-bounded. Replay
+coverage reports truncation when that budget is exceeded.
 
 Default identity hashes the canonical worktree path (case-normalized on
 Windows). Moving a project changes this default identity; old entries remain
@@ -228,7 +239,10 @@ isolation, relocation identity, Chinese lookup, filters, corrupt records,
 invalid vectors, stale sidecars, fallback, chunk coverage, write authorization,
 constant system context and bounded scans, plus usage events, rating
 aggregation, stats coverage and ordering, log rotation, supersession, reference
-validation and the knowledge layer. The suite has grown to 91 automated tests.
+validation and the knowledge layer. Regression tests also exercise delayed
+rotation, missing archive generations, real multi-process writers, stale-lock
+recovery, partial-line replay, opinion identity collisions and malformed
+record metadata.
 The smoke script separately checks real Chinese semantic ranking.
 
 Initial validation on this machine: 11 automated tests passed; the pinned local
