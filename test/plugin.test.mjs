@@ -295,6 +295,40 @@ test('journal_search and journal_read expose the knowledge layer end to end', as
   assert.equal((await call(plugin, 'journal_read', { id: write.id })).layer, 'entries');
 });
 
+test('journal_search matches tags (all) and files (any) as whole strings regardless of case, in both layers', async t => {
+  const { plugin } = await fixture(t, { usageTracking: false });
+  const first = await call(plugin, 'journal_write', { title: 'metadata case', body: 'body', tags: ['Worker', 'Build'], files: ['Src/Worker'] });
+  const decoy = await call(plugin, 'journal_write', { title: 'decoy', body: 'body', tags: ['Workers', 'Build'], files: ['Src/Workers'] });
+  const firstKnowledge = await call(plugin, 'journal_distill', { title: 'K', body: 'distilled', sources: [first.id], tags: ['Worker', 'Build'], files: ['Src/Worker'] });
+  const decoyKnowledge = await call(plugin, 'journal_distill', { title: 'K', body: 'distilled', sources: [decoy.id], tags: ['Workers', 'Build'], files: ['Src/Workers'] });
+  assert.equal(firstKnowledge.ok, true);
+  assert.equal(decoyKnowledge.ok, true);
+  // Every requested tag must match; any requested file must match. Both compare whole strings only.
+  const cases = [
+    [{ tags: ['Worker'] }, 'first'], [{ tags: ['worker'] }, 'first'], [{ tags: ['WORKER'] }, 'first'],
+    [{ tags: ['WORKER', 'build'] }, 'first'], [{ tags: ['worker', 'missing'] }, 'none'], [{ tags: ['work'] }, 'none'],
+    [{ tags: ['ＷＯＲＫＥＲ'] }, 'first'], // NFKC folds fullwidth Latin letters before comparison
+    [{ files: ['Src/Worker'] }, 'first'], [{ files: ['src/worker'] }, 'first'], [{ files: ['SRC/WORKER'] }, 'first'],
+    [{ files: ['no/such/path', 'src/WORKER'] }, 'first'], [{ files: ['missing/a', 'missing/b'] }, 'none'],
+    [{ files: ['src/work'] }, 'none'], [{ files: ['worker'] }, 'none'], // no substring, path-prefix or basename matching
+    [{ tags: ['WORKER'], files: ['src/WORKER'] }, 'first'],
+    [{ tags: ['WORKER'], files: ['src/WORKERS'] }, 'none'], // conjunctive: the first record fails files, the decoy fails tags
+  ];
+  for (const [layer, firstId, decoyId] of [['entries', first.id, decoy.id], ['knowledge', firstKnowledge.id, decoyKnowledge.id]]) {
+    for (const [args, expected] of cases) {
+      const found = await call(plugin, 'journal_search', { ...args, layer });
+      assert.equal(found.ok, true, `${layer} ${JSON.stringify(args)}`);
+      assert.deepEqual(found.hits.map(h => h.id), expected === 'none' ? [] : [firstId], `${layer} ${JSON.stringify(args)}`);
+    }
+    assert.equal((await call(plugin, 'journal_search', { tags: ['WORKER'], layer })).mode, 'metadata');
+    // Empty lists impose no restriction: both records of the selected layer, in no assumed order.
+    assert.deepEqual((await call(plugin, 'journal_search', { tags: [], files: [], layer })).hits.map(h => h.id).sort(), [firstId, decoyId].sort());
+    const [hit] = (await call(plugin, 'journal_search', { tags: ['WORKER'], files: ['src/WORKER'], layer })).hits;
+    assert.equal(hit.layer, layer);
+    assert.deepEqual([hit.tags, hit.files], [['Worker', 'Build'], ['Src/Worker']]); // hits keep the stored casing and order
+  }
+});
+
 test('journal_rate rates knowledge via the knowledge layer; corrupt and missing targets fail explicitly', async t => {
   const { root, plugin } = await fixture(t);
   const write = await call(plugin, 'journal_write', { title: 'raw', body: 'fact' });

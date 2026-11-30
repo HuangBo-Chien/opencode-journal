@@ -1,8 +1,13 @@
 import { hash, text } from './store.mjs';
 import { createProvider, vector, similarity } from './embeddings.mjs';
 
+// Shared fold for lexical comparison and metadata filters: NFKC, then locale-independent
+// lowercasing. The semantic query is deliberately NOT folded (it goes raw to provider.embed).
+function fold(value) {
+  return value.normalize('NFKC').toLowerCase();
+}
 function tokens(value) {
-  const normalized = value.normalize('NFKC').toLowerCase();
+  const normalized = fold(value);
   const result = normalized.match(/[\p{L}\p{N}_-]+/gu) ?? [];
   for (const run of normalized.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu) ?? []) {
     const chars = Array.from(run);
@@ -11,8 +16,8 @@ function tokens(value) {
   return new Set(result);
 }
 function lexical(entry, query) {
-  const haystack = `${entry.title}\n${entry.body}`.normalize('NFKC').toLowerCase();
-  const q = query.normalize('NFKC').toLowerCase();
+  const haystack = fold(`${entry.title}\n${entry.body}`);
+  const q = fold(query);
   if (haystack.includes(q)) return 1;
   const terms = tokens(q), words = tokens(haystack);
   return terms.size ? [...terms].filter(t => words.has(t)).length / terms.size : 0;
@@ -26,6 +31,22 @@ function list(value) {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > 32 || value.some(v => typeof v !== 'string' || !v.length || v.length > 512)) throw Error('INVALID_FILTER');
   return value;
+}
+// Metadata filters compare whole strings after the same fold as lexical search — never
+// substrings: every requested tag, any requested file, ANDed together. An empty filter
+// restricts nothing and folds nothing; otherwise a folded set is built per record as a
+// temporary. Records are immutable, so stored arrays are never rewritten and hits keep
+// their original spelling. A record lacking the stored list matches no non-empty filter.
+function matchesMetadata(record, tags, files) {
+  if (tags.length) {
+    const stored = new Set((record.tags ?? []).map(fold));
+    if (!tags.every(t => stored.has(t))) return false;
+  }
+  if (files.length) {
+    const stored = new Set((record.files ?? []).map(fold));
+    if (!files.some(f => stored.has(f))) return false;
+  }
+  return true;
 }
 // Replacement state derives from the FULL scanned knowledge set, independently of query
 // filters and pagination: a replacement excluded by tags, dates or page bounds still keeps
@@ -57,13 +78,12 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
     if (args.includeSuperseded !== undefined && (layer !== 'knowledge' || typeof args.includeSuperseded !== 'boolean')) throw Error('INVALID_LAYER_OPTION');
     const includeSuperseded = layer === 'knowledge' && args.includeSuperseded === true;
     const query = args.query === undefined ? undefined : text(args.query, 'QUERY', 2000);
-    const tags = list(args.tags), files = list(args.files), after = date(args.after), before = date(args.before);
+    const tags = list(args.tags).map(fold), files = list(args.files).map(fold), after = date(args.after), before = date(args.before);
     if (after !== undefined && before !== undefined && after > before) throw Error('INVALID_DATE_RANGE');
     // The two layers are never mixed in one result set: layer routes the scan target itself.
     const scan = await store.scan({ scope: args.scope ?? 'project', layer });
     const supersession = layer === 'knowledge' ? deriveSupersession(scan) : null;
-    let entries = scan.entries.filter(e => tags.every(t => e.tags.includes(t))
-      && (!files.length || files.some(f => e.files.includes(f)))
+    let entries = scan.entries.filter(e => matchesMetadata(e, tags, files)
       && (after === undefined || Date.parse(e.createdAt) >= after)
       && (before === undefined || Date.parse(e.createdAt) <= before));
     // Supersession is a filter, never a ranking input. Records known superseded from

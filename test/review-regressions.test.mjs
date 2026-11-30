@@ -129,6 +129,21 @@ test('a record-shaped non-file makes knowledge completeness unknown', async t =>
   assert.equal(result.hits[0].activeStatus, 'unknown');
 });
 
+test('knowledge keyword search ignores query case', async t => {
+  const { store } = await fixture(t);
+  const { entry } = await store.write({ title: 'source', body: 'alpha' }, context);
+  const { knowledge } = await store.distill({ title: 'Knowledge', body: 'Alpha is the verified fact', sources: [entry.id] }, context);
+  const search = createSearch({ store, semanticSearch: false, usageTracking: false });
+  const baseline = await search.search({ query: 'alpha', layer: 'knowledge' });
+  assert.equal(baseline.mode, 'text-fallback');
+  assert.deepEqual(baseline.hits.map(h => [h.id, h.score]), [[knowledge.id, 1]]); // the distilled record, never its raw source
+  assert.equal(baseline.hits[0].layer, 'knowledge');
+  assert.equal(baseline.hits[0].activeStatus, 'active');
+  for (const query of ['aLpHa', 'ALPHA']) {
+    assert.deepEqual((await search.search({ query, layer: 'knowledge' })).hits.map(h => [h.id, h.score]), baseline.hits.map(h => [h.id, h.score]), query);
+  }
+});
+
 test('disabled knowledge is absent from tool descriptions as well as schemas', async t => {
   const { root } = await fixture(t);
   const plugin = await JournalPlugin({ directory: root }, { dataDir: root, knowledgeLayer: false });

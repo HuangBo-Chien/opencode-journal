@@ -60,6 +60,42 @@ test('Chinese lexical retrieval, metadata filters, newest listing and pagination
   await assert.rejects(search.search({ before: 'not-a-date' }), /INVALID_DATE/);
 });
 
+test('keyword search ignores query case: lexical and fake-provider hybrid agree across variants', async t => {
+  const { store } = await fixture(t);
+  const retry = await store.write({ title: 'Worker Retry', body: 'the retry path was verified' }, context);
+  const workers = await store.write({ title: 'queue depth', body: 'WORKERS drain in order' }, context); // body-only match, no title match
+  const unrelated = await store.write({ title: 'unrelated', body: '設定資料庫備份' }, context);
+  const pairs = result => result.hits.map(h => [h.id, h.score]);
+  const scoreOf = (result, id) => result.hits.find(h => h.id === id).score;
+  const ascii = ['worker', 'Worker', 'WORKER'];
+  const lexical = createSearch({ store, semanticSearch: false, usageTracking: false });
+  const baseline = await lexical.search({ query: 'worker' });
+  assert.equal(baseline.mode, 'text-fallback');
+  assert.deepEqual(baseline.hits.map(h => h.id).sort(), [retry.entry.id, workers.entry.id].sort()); // the unrelated record is absent
+  assert.equal(scoreOf(baseline, retry.entry.id), 1);
+  assert.equal(scoreOf(baseline, workers.entry.id), 1); // substring fast path: `worker` inside `WORKERS`, unlike metadata filters
+  for (const query of [...ascii, 'ＷＯＲＫＥＲ']) { // NFKC folds the fullwidth query to the same lexical results
+    const found = await lexical.search({ query });
+    assert.equal(found.mode, 'text-fallback', query);
+    assert.deepEqual(pairs(found), pairs(baseline), query);
+  }
+  // Every vector is [1, 0], so similarity is 1 for all records and only the lexical boost separates them;
+  // the unrelated record therefore stays in hybrid mode (nothing here assumes real embeddings are case-invariant).
+  const provider = { space: 'keyword-case-v1', async embed() { return [1, 0]; } };
+  const hybrid = createSearch({ store, semanticSearch: true, usageTracking: false, provider });
+  const hybridBaseline = await hybrid.search({ query: 'worker' });
+  assert.equal(hybridBaseline.mode, 'hybrid');
+  assert.equal(hybridBaseline.hits.length, 3);
+  assert.deepEqual(hybridBaseline.hits.slice(0, 2).map(h => h.id).sort(), [retry.entry.id, workers.entry.id].sort()); // both matches outrank the unrelated record
+  assert.deepEqual(hybridBaseline.hits.map(h => h.score), [1.2, 1.2, 1]);
+  for (const query of ascii) {
+    const found = await hybrid.search({ query });
+    assert.equal(found.mode, 'hybrid', query);
+    assert.deepEqual(pairs(found), pairs(hybridBaseline), query);
+  }
+  assert.equal(await readFile(join(store.projectDir, 'usage.jsonl'), 'utf8').catch(e => e.code), 'ENOENT');
+});
+
 test('semantic index reused, stale content rebuilt, provider failure falls back', async t => {
   const { store } = await fixture(t);
   const saved = await store.write(entry, context);

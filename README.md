@@ -41,9 +41,12 @@ files remain; the plugin never deletes them automatically.
   changed content under that key is rejected. Without a key each write is a
   new historical event. Store evidence references as text, not imported files.
 - `journal_search`: optional query, scope (`project` default or explicit `all`),
-  tags (all match), files (any exact match), after/before (ISO timestamps,
-  inclusive), limit (1–50, default 5), offset, layer (`entries` default or
-  `knowledge`; the layers are never mixed). Without query, list newest entries.
+  tags and files (metadata match, not a filesystem lookup: all requested tags
+  and any requested file must each equal a whole stored string, never a
+  substring, compared case-insensitively after Unicode NFKC normalization),
+  after/before (ISO timestamps, inclusive), limit (1–50, default 5), offset,
+  layer (`entries` default or `knowledge`; the layers are never mixed). Without
+  query, list newest entries.
   Results contain short snippets, projectKey, layer and ID; full bodies require
   read. Knowledge hits carry `activeStatus` (`active`, `superseded` or
   `unknown`) and the response reports `supersessionComplete`; superseded
