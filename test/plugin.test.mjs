@@ -4,6 +4,7 @@ import { mkdtemp, rm, readdir, mkdir, readFile, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Plugin from '../src/index.mjs';
+import { tool } from '@opencode-ai/plugin/tool';
 
 async function fixture(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'opencode-journal-plugin-'));
@@ -62,12 +63,15 @@ test('usageTracking=false omits usage tools and guidance, reports disabled witho
   const out = { system: [] };
   await plugin['experimental.chat.system.transform']({}, out);
   assert.ok(!out.system[0].includes('journal_rate'));
+  assert.ok(!out.system[0].includes('journal_annotate')); // annotations default off: no guidance sentence either
   const { projectKey } = await call(plugin, 'journal_status');
   await mkdir(join(root, 'data', 'projects', projectKey), { recursive: true });
   await writeFile(usagePath(root, projectKey), JSON.stringify({ t: 'rate', id: 'a'.repeat(64), layer: 'entries', score: 5, sid: 's1', ts: '2026-10-17T00:00:00.000Z' }) + '\n');
   const status = await call(plugin, 'journal_status');
   assert.deepEqual({ usageTracking: status.usageTracking, usageEvents: status.usageEvents, usageCoverage: status.usageCoverage },
     { usageTracking: false, usageEvents: null, usageCoverage: null });
+  assert.deepEqual({ annotations: status.annotations, annotationEvents: status.annotationEvents, annotationCoverage: status.annotationCoverage },
+    { annotations: false, annotationEvents: null, annotationCoverage: null }); // annotation status is reported disabled alongside usage
   const control = await Plugin({ directory: root, worktree: root }, { dataDir: join(root, 'data'), semanticSearch: false });
   const seen = await call(control, 'journal_status'); // the seeded log is legible: an enabled tracker reports it
   assert.equal(seen.usageTracking, true);
@@ -409,16 +413,19 @@ test('both switches off: body-only NOTE, double-null disabled status, exactly th
   await plugin['experimental.chat.system.transform']({}, out);
   assert.ok(out.system[0].includes('Journal tools provide historical records')); // NOTE is body-only
   assert.ok(!out.system[0].includes('journal_rate'));
+  assert.ok(!out.system[0].includes('journal_annotate'));
   assert.ok(!out.system[0].includes('layer=knowledge'));
   const status = await call(plugin, 'journal_status');
   assert.deepEqual({
     usageTracking: status.usageTracking, usageEvents: status.usageEvents, usageCoverage: status.usageCoverage,
     knowledgeWithinScan: status.knowledgeWithinScan, knowledgeScan: status.knowledgeScan,
     hitRecordingFailures: status.hitRecordingFailures,
+    annotations: status.annotations, annotationEvents: status.annotationEvents, annotationCoverage: status.annotationCoverage,
   }, {
     usageTracking: false, usageEvents: null, usageCoverage: null,
     knowledgeWithinScan: null, knowledgeScan: null,
     hitRecordingFailures: null,
+    annotations: false, annotationEvents: null, annotationCoverage: null,
   });
 });
 
@@ -441,4 +448,145 @@ test('NOTE composes from the enabled feature set with constant bytes', async t =
   await usageOff.plugin['experimental.chat.system.transform']({}, withoutUsage);
   assert.ok(!withoutUsage.system[0].includes('journal_rate'));
   assert.ok(withoutUsage.system[0].includes('layer=knowledge'));
+  // Annotation switch: the sentence is keyed only to `annotations` and appended after the existing
+  // conditional sentences with the same one-space join. Every off-form is byte-identical to the
+  // baseline, including an explicit `annotations: undefined`, so the default NOTE is unchanged.
+  const SENTENCE = 'Use journal_annotate to declare warnings or links; annotations are reader opinions and never affect search results or ranking (only what is displayed alongside them).';
+  const noteOf = async options => {
+    const out = { system: [] };
+    await (await fixture(t, options)).plugin['experimental.chat.system.transform']({}, out);
+    return out.system[0];
+  };
+  const baseline = Buffer.from(await noteOf({}));
+  const baselineText = baseline.toString();
+  assert.ok(!baselineText.includes('journal_annotate'));
+  assert.ok(Buffer.from(await noteOf({ annotations: false })).equals(baseline));
+  assert.ok(Buffer.from(await noteOf({ annotations: undefined })).equals(baseline));
+  assert.ok(Buffer.from(await noteOf({ annotations: false, usageTracking: false })).equals(Buffer.from(withoutUsage.system[0])));
+  const on = await noteOf({ annotations: true });
+  assert.equal(on, baselineText.replace('\n</journal_instructions>', ` ${SENTENCE}\n</journal_instructions>`));
+  const onlyAnnotations = await noteOf({ annotations: true, usageTracking: false, knowledgeLayer: false });
+  assert.ok(onlyAnnotations.includes(SENTENCE));
+  assert.ok(!onlyAnnotations.includes('journal_rate'));
+  assert.ok(!onlyAnnotations.includes('layer=knowledge'));
+  // Hook deduplication is unchanged: the constant is pushed once, and a different configuration is a different constant.
+  const enabledHook = (await fixture(t, { annotations: true })).plugin['experimental.chat.system.transform'];
+  const twice = { system: [] };
+  await enabledHook({}, twice);
+  await enabledHook({}, twice);
+  assert.equal(twice.system.length, 1);
+  assert.equal(twice.system[0], on);
+  const mixed = { system: [baselineText] };
+  await enabledHook({}, mixed);
+  assert.deepEqual(mixed.system, [baselineText, on]);
+});
+
+test('annotations:true adds exactly journal_annotate, independent of the usage and knowledge switches', async t => {
+  const seven = ['journal_distill', 'journal_rate', 'journal_read', 'journal_search', 'journal_stats', 'journal_status', 'journal_write'];
+  assert.deepEqual(Object.keys((await fixture(t, { annotations: true })).plugin.tool).sort(), ['journal_annotate', ...seven]);
+  assert.deepEqual(Object.keys((await fixture(t, { annotations: true, usageTracking: false })).plugin.tool).sort(),
+    ['journal_annotate', 'journal_distill', 'journal_read', 'journal_search', 'journal_status', 'journal_write']);
+  assert.deepEqual(Object.keys((await fixture(t, { annotations: true, knowledgeLayer: false })).plugin.tool).sort(),
+    ['journal_annotate', 'journal_rate', 'journal_read', 'journal_search', 'journal_stats', 'journal_status', 'journal_write']);
+  assert.deepEqual(Object.keys((await fixture(t, { annotations: true, usageTracking: false, knowledgeLayer: false })).plugin.tool).sort(),
+    ['journal_annotate', 'journal_read', 'journal_search', 'journal_status', 'journal_write']);
+  for (const options of [{}, { annotations: false }, { annotations: undefined }]) {
+    assert.deepEqual(Object.keys((await fixture(t, options)).plugin.tool).sort(), seven); // opt-in: the default registry is untouched
+  }
+  for (const bad of ['true', 'no', 1, null]) await assert.rejects(Plugin({}, { annotations: bad }), /Invalid journal option: annotations/);
+  await assert.rejects(Plugin({}, { annotation: true }), /Unknown journal option: annotation/);
+  await assert.rejects(Plugin({}, { includeAnnotations: true }), /Unknown journal option/);
+});
+
+test('annotations default off: no journal_annotate, and no annotation args, overlay or status fields anywhere', async t => {
+  const { plugin } = await fixture(t);
+  assert.equal('journal_annotate' in plugin.tool, false);
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y alpha' });
+  const read = await call(plugin, 'journal_read', { id: write.id });
+  assert.equal(read.ok, true);
+  assert.deepEqual(Object.keys(read).sort(), ['entry', 'layer', 'ok']); // no warnings/related/relatedTruncated/annotationCoverage
+  for (const args of [{}, { query: 'alpha' }, { tags: ['x'] }]) {
+    const found = await call(plugin, 'journal_search', args);
+    assert.equal(found.ok, true);
+    assert.equal('annotationCoverage' in found, false);
+    for (const hit of found.hits) for (const key of ['warnings', 'related', 'relatedTruncated']) assert.equal(key in hit, false, key);
+  }
+  const status = await call(plugin, 'journal_status');
+  assert.deepEqual({ annotations: status.annotations, annotationEvents: status.annotationEvents, annotationCoverage: status.annotationCoverage },
+    { annotations: false, annotationEvents: null, annotationCoverage: null });
+  // No annotation filter or query arguments appear on read/search/status in either configuration:
+  // the three arg shapes are identical with the feature on or off.
+  const enabled = await fixture(t, { annotations: true });
+  for (const name of ['journal_read', 'journal_search', 'journal_status']) {
+    assert.deepEqual(Object.keys(enabled.plugin.tool[name].args), Object.keys(plugin.tool[name].args), name);
+  }
+  assert.deepEqual(Object.keys(enabled.plugin.tool.journal_annotate.args).sort(), ['kind', 'marker', 'note', 'op', 'source', 'target', 'type']);
+});
+
+test('journal_annotate schema: flat args, strict knowledge-aware endpoints, enums are the store vocabulary', async t => {
+  const z = tool.schema;
+  const { plugin } = await fixture(t, { annotations: true });
+  const { args } = plugin.tool.journal_annotate;
+  assert.equal('layer' in args, false); // flat convention: a layer lives inside each endpoint only
+  assert.deepEqual(args.kind.options, ['marker', 'link']);
+  assert.deepEqual(args.op.options, ['add', 'remove']);
+  assert.deepEqual(args.marker.unwrap().options, ['outdated', 'contradictory', 'controversial']); // optional wrapper: the enum is its inner type
+  assert.deepEqual(args.type.unwrap().options, ['contradicts', 'supersedes', 'related', 'same-task']);
+  assert.ok('layer' in args.source.shape);
+  assert.ok('layer' in args.target.unwrap().shape); // target is optional: the strict object is its inner type
+  const id = 'a'.repeat(64), other = 'b'.repeat(64);
+  const source = args.source; // already the strict endpoint schema, not a shape
+  assert.equal(source.safeParse({ id }).success, true); // both endpoints default independently
+  assert.equal(source.safeParse({ id, projectKey: other, layer: 'knowledge' }).success, true);
+  assert.equal(source.safeParse({ id, extra: 1 }).success, false); // strict endpoint shape
+  assert.equal(source.safeParse({ id: 'not-hex' }).success, false);
+  assert.equal(source.safeParse({ id, projectKey: 'not-hex' }).success, false);
+  const schema = z.object(args);
+  assert.equal(schema.safeParse({ kind: 'marker', op: 'add', source: { id }, marker: 'outdated' }).success, true);
+  assert.equal(schema.safeParse({ kind: 'link', op: 'remove', source: { id }, target: { id: other }, type: 'related' }).success, true);
+  assert.equal(schema.safeParse({ kind: 'link', op: 'add', source: { id }, target: { id: other }, type: 'related', note: 'n'.repeat(256) }).success, true);
+  for (const bad of [
+    { kind: 'flag', op: 'add', source: { id }, marker: 'outdated' },
+    { kind: 'marker', op: 'toggle', source: { id }, marker: 'outdated' },
+    { kind: 'marker', op: 'add', source: { id }, marker: 'stale' },
+    { kind: 'link', op: 'add', source: { id }, target: { id: other }, type: 'duplicate' },
+    { kind: 'link', op: 'add', source: { id }, target: { id: other }, type: 'related', note: '' },
+    { kind: 'link', op: 'add', source: { id }, target: { id: other }, type: 'related', note: 'n'.repeat(257) },
+    { kind: 'marker', op: 'add', source: { id, layer: 'wiki' }, marker: 'outdated' },
+    { kind: 'marker', op: 'add', source: { id, sid: 'spoof' }, marker: 'outdated' }, // no attribution key in an endpoint
+    { kind: 'link', op: 'add', source: { id }, target: other, type: 'related' },
+  ]) assert.equal(schema.safeParse(bad).success, false, JSON.stringify(bad));
+  // The enum values are the store's frozen vocabulary, not copies maintained here.
+  const store = await import('../src/store.mjs');
+  assert.deepEqual(args.marker.unwrap().options, store.ANNOTATION_WARNINGS);
+  assert.deepEqual(args.type.unwrap().options, store.ANNOTATION_LINK_TYPES);
+  // knowledgeLayer=false omits the nested endpoint layer exactly like the existing layer args, and a
+  // direct execute still passing one — even as an explicit undefined key — fails with INVALID_LAYER_OPTION.
+  const off = await fixture(t, { annotations: true, knowledgeLayer: false });
+  const flat = off.plugin.tool.journal_annotate.args;
+  assert.equal('layer' in flat.source.shape, false);
+  assert.equal('layer' in flat.target.unwrap().shape, false);
+  const write = await call(off.plugin, 'journal_write', { title: 'x', body: 'y' });
+  for (const bad of [{ id: write.id, layer: 'entries' }, { id: write.id, layer: undefined }]) {
+    assert.deepEqual(await call(off.plugin, 'journal_annotate', { kind: 'marker', op: 'add', source: bad, marker: 'outdated' }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+    assert.deepEqual(await call(off.plugin, 'journal_annotate', { kind: 'link', op: 'add', source: { id: write.id }, target: bad, type: 'related' }), { ok: false, code: 'INVALID_LAYER_OPTION' });
+  }
+  assert.equal((await call(off.plugin, 'journal_annotate', { kind: 'marker', op: 'add', source: { id: write.id }, marker: 'outdated' })).ok, true); // the entries surface still works
+});
+
+test('annotations:true empty search page reports the vacuous coverage through the tool; the default keeps the key absent', async t => {
+  const enabled = await fixture(t, { annotations: true, usageTracking: false });
+  const write = await call(enabled.plugin, 'journal_write', { title: 'x', body: 'y alpha' });
+  const empty = await call(enabled.plugin, 'journal_search', { tags: ['no-such-tag'] });
+  assert.deepEqual(empty.hits, []);
+  // Store scope, every flag false, complete, no projects (plan §3) — the key is present, never omitted, on an empty page.
+  assert.deepEqual(empty.annotationCoverage, { scope: 'store', complete: true, listingTruncated: false, listingFailed: false, projectLimitReached: false, projects: [] });
+  const again = await call(enabled.plugin, 'journal_search', { query: 'nothing-matches' });
+  assert.deepEqual(again.annotationCoverage, empty.annotationCoverage);
+  const hit = await call(enabled.plugin, 'journal_search', { query: 'alpha' });
+  assert.deepEqual(hit.hits.map(h => h.id), [write.id]);
+  assert.equal(hit.annotationCoverage.scope, 'store'); // a nonempty page: the store's own coverage
+  const off = await fixture(t, { usageTracking: false });
+  await call(off.plugin, 'journal_write', { title: 'x', body: 'y alpha' });
+  assert.equal('annotationCoverage' in await call(off.plugin, 'journal_search', { tags: ['no-such-tag'] }), false); // disabled: unchanged
 });

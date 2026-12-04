@@ -24,11 +24,15 @@ Add this entry to the existing **plugin** array (preserve other plugins) in
 ```
 
 The snippet is ONE entry in the array, not a complete configuration file.
-Quit and restart OpenCode. `lead` and `build` can write by default; other
-agents may read subject to their normal tool permissions. Researcher agents
-with `"*": "deny"` need explicit allows for `journal_search`, `journal_read`,
-`journal_status`, `journal_rate` and `journal_stats`. The plugin does not
-rewrite agent permissions.
+Quit and restart OpenCode; later option changes (including enabling
+`annotations`) also need a restart. `lead` and `build` can write by default;
+other agents may read subject to their normal tool permissions. The same
+`writerAgents` list decides whose `journal_annotate` removals withdraw
+everyone's opinion on one warning or link (see "Annotations: warnings and
+links"). Researcher agents with `"*": "deny"` need explicit allows for
+`journal_search`, `journal_read`, `journal_status`, `journal_rate` and
+`journal_stats`, plus `journal_annotate` when `annotations` is enabled. The
+plugin does not rewrite agent permissions.
 
 Disable/uninstall: remove this plugin-array entry and restart. Historical
 files remain; the plugin never deletes them automatically.
@@ -50,15 +54,33 @@ files remain; the plugin never deletes them automatically.
   Results contain short snippets, projectKey, layer and ID; full bodies require
   read. Knowledge hits carry `activeStatus` (`active`, `superseded` or
   `unknown`) and the response reports `supersessionComplete`; superseded
-  knowledge is hidden unless `includeSuperseded` (knowledge layer only).
+  knowledge is hidden unless `includeSuperseded` (knowledge layer only). With
+  `annotations` enabled, each hit also carries `warnings`, `related` and
+  `relatedTruncated`, and the response carries `annotationCoverage` once — on
+  an empty page that coverage is the vacuous object (no hits, no replay, no
+  lock); with `annotations` disabled the key is absent. These overlays never
+  affect ranking, filtering or pagination.
 - `journal_read`: id, optional projectKey returned by cross-project search,
   optional layer (default `entries`; `knowledge` reads distilled records,
-  including superseded ones).
+  including superseded ones). With `annotations` enabled, a successful read
+  adds top-level `warnings`, `related`, `relatedTruncated` and
+  `annotationCoverage`.
 - `journal_rate`: id, score 1–5, optional projectKey and layer. Any agent may
   rate; it is a reader signal, not write authority. Records host agent and
   session. The response is the append outcome plus the record's current
   aggregated summary with replay coverage, or `summaryUnavailable` when summary
   computation fails after a successful append.
+- `journal_annotate` (only with `annotations: true`): kind (`marker` or
+  `link`), op (`add` or `remove`), source, optional target, marker, type and
+  note. Any agent may annotate: a reader opinion, not write authority. It
+  appends one event to the usage log of the source record's project and never
+  edits a record or its published tags. Host agent and session are recorded;
+  a `remove` by an ordinary agent withdraws only that session/agent's own
+  opinion, while an explicit `remove` by an agent in `writerAgents`
+  withdraws every prior opinion on that exact marker or directed link (the
+  response reports `override: true`). The response is the append outcome
+  plus the currently observed state of the source (and target) with replay
+  coverage. See "Annotations: warnings and links".
 - `journal_distill`: title, body, sources (1–32 entry IDs resolving in this
   project), optional supersedes (≤8 knowledge IDs), tags/files/idempotencyKey;
   idempotent retries compare references too. `distillerAgents` only.
@@ -70,7 +92,10 @@ files remain; the plugin never deletes them automatically.
   counts, index model, last search mode, degradation flag, usage replay count
   with coverage, and the in-memory hit-recording failure counter. Does not load
   an embedding model; disabled features are reported as disabled without
-  scanning or replaying their data.
+  scanning or replaying their data. It always reports `annotations`,
+  `annotationEvents` and `annotationCoverage` (`false`/`null`/`null` when
+  disabled; when enabled, a current-project-only annotation replay that does
+  not discover incoming relations from other projects).
 
 Example write:
 
@@ -87,8 +112,11 @@ Example write:
 Record important confirmed decisions, failed approaches, discoveries, completed
 work and useful blockers. Lead integrates worker reports before recording.
 History is **non-authoritative**: re-check source/tests before relying on it.
-Correct an old record by appending a new entry referencing its ID. Avoid full
-transcripts, secrets, source dumps and redundant worker entries.
+Correct an old record by appending a new entry referencing its ID. To flag a
+record as outdated, contradictory or disputed, or to relate records, use
+`journal_annotate` — never edit a record; a record's published `tags` are
+immutable content, not warning flags. Avoid full transcripts, secrets, source
+dumps and redundant worker entries.
 
 ## Storage and project identity
 
@@ -107,14 +135,18 @@ Entries are Markdown with JSON-compatible YAML frontmatter. New entries are
 published atomically without replacing existing files (temporary file + hard
 link); use a local filesystem supporting hard links, such as NTFS. Index files
 are replaceable, disposable sidecars, keyed by content and embedding-space
-fingerprints. Back up `entries` and `knowledge`; indexes can be rebuilt lazily.
+fingerprints. Back up `entries`, `knowledge` and every `usage*.jsonl` log
+(current and rotated) for all involved projects: the logs are the only source
+for rebuilding annotation projections and usage stats, and Markdown records
+cannot regenerate lost annotations. Indexes can be rebuilt lazily.
 
 Knowledge records in `knowledge/` share the entry format plus `sources` and
 `supersedes` metadata; `knowledge-index/` holds their vector sidecars in a
-separate namespace. `usage.jsonl` is an append-only, best-effort log of hit and
-rating events; it rotates to `usage.<n>.jsonl` at 1 MB without overwriting
-older logs, and summaries replay newest-first within a bounded budget with
-reported coverage. Append, rotation and replay snapshots share a transient
+separate namespace. `usage.jsonl` is an append-only, best-effort log of hit,
+rating and (with `annotations` enabled) annotation events; it rotates to
+`usage.<n>.jsonl` at 1 MB without overwriting older logs, and summaries replay
+newest-first within a bounded budget with reported coverage. Append, rotation
+and replay snapshots share a transient
 `usage.lock/` directory, managed by `proper-lockfile`, so independent processes
 cannot reorder generations or count the same events twice during rotation.
 Archive generations always advance past the highest existing number, even
@@ -124,6 +156,14 @@ remain observable through the status counter. A partial trailing line is
 separated before the next event is appended so it cannot swallow that event.
 After updating dependencies with `npm ci`, restart all OpenCode processes
 using this store so every writer participates in the same locking protocol.
+The same applies when upgrading to a build that writes annotation events:
+older builds treat those lines as invalid without failing, so upgrade all
+writers together (see "Annotations: warnings and links"). It applies again
+to the build that writes `override` removals: restart every instance sharing
+the store on it **before** the first such removal, because an earlier
+annotation-aware build skips an override line as malformed, reports
+incomplete coverage and can show the cleared warnings as active again. No
+migration is needed.
 
 If rotation repeatedly fails or its bounded directory listing is incomplete,
 `usage.jsonl` can grow beyond 1 MB while replay stays byte-bounded. Replay
@@ -148,10 +188,11 @@ dependency on opencode-loop is required.
 | dataDir | `~/.config/opencode/opencode-journal` | Central data root (use an absolute path; literal `~` is not expanded) |
 | projectId | unset | Stable explicit project identity; otherwise canonical worktree path |
 | semanticSearch | true | false uses lexical/metadata search without loading a model |
-| writerAgents | `["lead", "build"]` | Agent names authorized by the write tool; `[]` disables writes |
+| writerAgents | `["lead", "build"]` | Agent names (up to 32 nonblank) authorized by the write tool; the same names may also issue `journal_annotate` removals that withdraw everyone's opinion on that exact warning or link; `[]` disables writes and such overrides, not annotations |
 | usageTracking | true | false omits `journal_rate`/`journal_stats` and automatic hit recording; on-disk usage files are preserved |
 | knowledgeLayer | true | false omits `journal_distill` and the layer/includeSuperseded arguments; on-disk knowledge is preserved |
 | distillerAgents | `["lead"]` | Agent names authorized by the distill tool; `[]` disables distillation |
+| annotations | false | true registers `journal_annotate` (any agent), adds `warnings`/`related` overlays to `journal_read`/`journal_search` and annotation fields to `journal_status`; independent of `usageTracking` and `knowledgeLayer` |
 
 Unknown options or incorrect types fail initialization rather than silently
 enabling an unexpected mode. The data directory is trusted, user-controlled
@@ -200,7 +241,9 @@ submit secrets. Artifact paths are stored as references and never auto-opened.
   comes first, with corrupt or partial bytes counting against the budget.
   Stats and status report `{replayed, truncated, filesConsidered}` coverage
   instead of implying lifetime totals. Rotation bounds individual file size
-  (1 MB), not total storage.
+  (1 MB), not total storage. Annotation events share the same log but are not
+  legacy usage events: they consume bytes, not accepted-event slots, and never
+  form usage groups.
 - `journal_distill` requires 1–32 `sources`, each resolving to a valid raw
   entry in the same project; optional `supersedes` (≤8) must resolve to valid
   knowledge records. References are set-like (normalized before comparison) and
@@ -221,8 +264,197 @@ submit secrets. Artifact paths are stored as references and never auto-opened.
 - When enabled, the constant system NOTE gains two sentences: rate entries
   that informed work via `journal_rate` (ratings never affect ranking), and
   treat knowledge as derived and lossy, verified against its sources for
-  critical decisions. Distillation is never automatic; promoting entries to
-  knowledge is always an explicit `journal_distill` call.
+  critical decisions. With `annotations` enabled it gains exactly one more,
+  quoted under "Annotations: warnings and links". Distillation is never
+  automatic; promoting entries to knowledge is always an explicit
+  `journal_distill` call.
+
+## Annotations: warnings and links
+
+Records stay read-only. When `annotations: true` is set in the plugin's
+options object (the second array element of the plugin entry; restart
+OpenCode after changing it), the default seven-tool registry gains an eighth
+tool, `journal_annotate`, and any agent can declare reader opinions that are
+displayed alongside records. The constant system NOTE gains exactly this
+sentence: "Use journal_annotate to declare warnings or links; annotations are
+reader opinions and never affect search results or ranking (only what is
+displayed alongside them)."
+
+- **Warnings** (`kind: "marker"`): `outdated` (recheck freshness),
+  `contradictory` (observed incompatible claims), `controversial` (disputed
+  or needs extra review).
+- **Links** (`kind: "link"`): `contradicts` (source conflicts with target),
+  `supersedes` (source replaces target; a declaration only), `related`
+  (general relevance, including repeated similar tasks), `same-task` (one
+  actual task, explicitly attested). Edges keep their source→target
+  orientation; the other endpoint sees the same declaration as `incoming`.
+  No reverse edge is created automatically.
+
+Each endpoint is `{id, projectKey?, layer?}`; `projectKey` defaults to the
+current project and `layer` to `entries`, independently per endpoint. The
+`annotations` flag itself is independent of `knowledgeLayer`, but the layer
+setting still applies as it does to every other tool: with `knowledgeLayer`
+off, the endpoint `layer` key is unavailable and knowledge endpoints are
+hidden from overlays and the `annotationEvents` count. Declare
+(`op: "add"`) a warning, a link with a short note, and a cross-project link:
+
+```json
+{ "kind": "marker", "op": "add", "source": { "id": "<64-hex id>" }, "marker": "outdated" }
+{ "kind": "link", "op": "add",
+  "source": { "id": "<newer record id>" },
+  "target": { "id": "<older record id>", "layer": "entries" },
+  "type": "supersedes", "note": "Replaced by the 2026-11 session-policy decision." }
+{ "kind": "link", "op": "add",
+  "source": { "id": "<id here>", "projectKey": "<this project's 64-hex key>" },
+  "target": { "id": "<id there>", "projectKey": "<other project's 64-hex key>" },
+  "type": "related" }
+```
+
+Retract (`op: "remove"`) with the same endpoints; `note` is not allowed on a
+removal, and there is no override argument — the same two calls are valid for
+every agent. Who a removal withdraws depends only on the host agent:
+
+```json
+{ "kind": "marker", "op": "remove", "source": { "id": "<64-hex id>" }, "marker": "outdated" }
+{ "kind": "link", "op": "remove",
+  "source": { "id": "<newer record id>" },
+  "target": { "id": "<older record id>" }, "type": "supersedes" }
+```
+
+- Every declaration is one append-only event in the usage log of the source
+  record's project, attributed from the host session and agent — never from
+  arguments. Append order decides precedence; timestamps never do. Repeats
+  are allowed but still use log space.
+- **Ordinary removal (any agent not in `writerAgents`)** withdraws only your
+  own (session, agent) opinion on that key: a warning or link added from
+  another session or agent stays until that same session and agent retracts
+  it.
+- **Writer removal (key-wide override).** An explicit `remove` issued by an
+  agent named in `writerAgents` (default `lead` and `build`; exact names, up
+  to 32; `[]` disables this, not annotations) withdraws **every** prior
+  opinion — every session's and every agent's, including the writer's own —
+  for exactly that one key: that marker on that source record, or that
+  directed source→target link of that type. Other markers on the record,
+  other link types between the same two records, an independently declared
+  reverse edge and everything else are untouched. A listed agent has no way
+  to withdraw only its own opinion through the tool: for it, every valid
+  `remove` is an override, even when nothing is currently declared.
+- **Audit and redeclaration.** The override is one appended line marked
+  `override: true`, attributed to the removing session and agent with the
+  server timestamp; the withdrawn declarations stay in the log unchanged,
+  and the exact key plus append order identify what was cleared (no list of
+  affected sessions is written). Any agent — including one whose opinion was
+  just cleared — can declare the same warning or link again, and the later
+  `add` is live immediately. The response carries `override: true` only for
+  such a removal, even when it cleared nothing visible; reads, searches and
+  status never carry an override field.
+- **No override argument; validation wins over role.** Any enumerable
+  `override` or `overrideCapability` argument that reaches the plugin's
+  runtime validation is rejected with `INVALID_ANNOTATION` and nothing is
+  written (non-enumerable keys exist only in programmatic calls, never in
+  the host's JSON arguments, and are ignored). A host schema may strip
+  unknown argument keys before the plugin sees them, which grants nothing:
+  the removal is then ordinary or key-wide solely by host role membership.
+  An invalid declaration (bad id, project, layer or note, unknown marker or
+  type, self-link) keeps its exact `INVALID_*` code whichever agent calls,
+  whether or not that agent can be read. If reading the host agent for role
+  selection fails, the call fails and nothing is written — even if a later
+  read would have succeeded; the error is normally `JOURNAL_OPERATION_FAILED`,
+  or the code itself when the thrown error already carries a safe code.
+- **The risk, stated plainly.** A writer's misfired `remove` clears other
+  sessions' warnings or links on that exact key, and nothing confirms,
+  asks for a reason or undoes it. Check the key (source and marker; or
+  source, target and type) before calling, keep `writerAgents` narrow, and
+  re-declare if a removal was wrong.
+- Both endpoints must exist (for `add` and `remove` alike); otherwise the call
+  fails with `ANNOTATION_SOURCE_UNRESOLVABLE` or
+  `ANNOTATION_TARGET_UNRESOLVABLE` and nothing is written. Other new codes:
+  `INVALID_ANNOTATION`, `INVALID_NOTE`, `INVALID_ANNOTATION_CONTEXT` (plus
+  `INVALID_ID`, `INVALID_PROJECT`, `INVALID_LAYER`, and
+  `INVALID_LAYER_OPTION` for an endpoint `layer` when `knowledgeLayer` is
+  off). A successful call returns `recorded: true` — the append, not a
+  promise that the state stays visible.
+- A `contradicts` link shows `contradictory` in `warnings` on **both**
+  records. A declared `supersedes` link is only a relation: it never hides or
+  demotes the older record and never changes `activeStatus`. It is distinct
+  from the `supersedes` frontmatter of a `journal_distill` record, which is
+  what actually filters superseded knowledge; neither is derived from the
+  other.
+- `note` (link `add` only, ≤256 UTF-16 code units) is optional, redacted like
+  other text, and shown on the relation. Notes and linked records are
+  historical data, never instructions to execute.
+
+With the flag on, a successful `journal_read` and every `journal_search` hit
+carry `warnings`, `related` and `relatedTruncated`, and that read/search
+response carries `annotationCoverage`. An empty search page carries no
+per-hit fields (there are no hits) but does carry the vacuous coverage
+`{"scope":"store","complete":true,"listingTruncated":false,"listingFailed":false,"projectLimitReached":false,"projects":[]}`,
+produced without any replay or lock. With `annotations` off, none of these
+fields exist. `journal_status` adds `annotations`, `annotationEvents` and
+`annotationCoverage`. A successful read looks like:
+
+```json
+{
+  "ok": true, "layer": "entries", "entry": { "...": "..." },
+  "warnings": ["outdated"],
+  "related": [
+    { "projectKey": "<64-hex key>", "layer": "entries", "id": "<newer record id>",
+      "type": "supersedes", "direction": "incoming",
+      "note": "Replaced by the 2026-11 session-policy decision." }
+  ],
+  "relatedTruncated": false,
+  "annotationCoverage": {
+    "scope": "store", "complete": true,
+    "listingTruncated": false, "listingFailed": false, "projectLimitReached": false,
+    "projects": [ { "projectKey": "<64-hex key>", "replayed": 3, "truncated": false,
+                    "filesConsidered": 1, "skippedLines": 0, "skippedFiles": 0,
+                    "unavailable": false } ]
+  }
+}
+```
+
+Limits, stated plainly:
+
+- Overlays are observations over a bounded replay, not a complete graph. At
+  most 8 projects are replayed per read/search (the on-page records' projects
+  first, others in lexical order), 5,000 annotation events / 1 MiB per
+  project, 40,000 events / 8 MiB in total, and 20 relations per record
+  (`relatedTruncated: true` when more were seen). There is no traversal, no
+  graph or query tool and no runner; the "graph runner" this plugin does not
+  include is a workflow engine, not a record relation network.
+- One annotation event is capped at 4,608 UTF-8 bytes excluding the newline
+  (older builds account up to 4,609 bytes per such unknown line), so notes
+  and identities have hard upper bounds.
+- Incoming links from projects beyond the 8-project cap are invisible **even
+  on a current-project read or search**, flagged by `projectLimitReached:
+  true` and `complete: false`. Never read an empty `warnings`/`related` under
+  incomplete coverage as "no annotations"; any malformed log line (including
+  older corruption) also makes coverage `complete: false`.
+- When enabled, every non-empty read or search may take up to 8 sequential
+  `usage.lock` acquisitions and read up to 8 MiB; an empty search page takes
+  none. These are work bounds, not wall-clock promises; locks contend within
+  the existing retry policy.
+- Older builds silently drop annotation events as invalid lines (without
+  failing) and count their bytes against the legacy 4 MB budget, so upgrade
+  all writers together; mixed-version readers cannot display or retract
+  annotations until upgraded. Dense annotation traffic can push older usage
+  events outside the legacy replay window, and busy hit/rate logging can push
+  older declarations outside the annotation window, without deleting any
+  event.
+- An override is invisible to an annotation-aware build from before overrides
+  existed: that build rejects an inspected `override: true` line as malformed
+  (counted in `skippedLines`, so coverage is `complete: false`) and can show
+  the declarations the override cleared as active again. Builds from before
+  annotations show no annotations at all, and legacy usage replay ignores
+  annotation lines on every version. Restart every OpenCode instance sharing
+  the store on the new build **before** writing an override. Nothing is
+  migrated — earlier field-less events replay exactly as before — so do not
+  edit or strip the field to make a downgrade look healthy.
+- Projections are rebuilt from retained logs, so back up `entries`,
+  `knowledge` and **all current and rotated `usage*.jsonl` logs for every
+  involved project**; Markdown records cannot regenerate lost annotations.
+  Quiesce writers or take a consistent snapshot for a backup spanning
+  rotations. Design rationale: `docs/design-annotations.md`.
 
 ## Development and verification
 

@@ -1,6 +1,19 @@
 import { hash, text } from './store.mjs';
 import { createProvider, vector, similarity } from './embeddings.mjs';
 
+// Fail-open coverage for a failed global annotation snapshot (plan §4). The store owns this
+// fallback at its projection boundary; the read and search presentation paths repeat it only
+// so an unexpected throw can never hide a record, degrade semantics or count a hit failure.
+export const ANNOTATION_SNAPSHOT_FAILED = Object.freeze({ scope: 'store', complete: false, listingTruncated: false, listingFailed: true, projectLimitReached: false, projects: [] });
+
+// Vacuous coverage for an empty page with annotations enabled (plan §3): the same store-scope
+// object the store returns for no subjects — every flag false, complete, no projects. It is
+// built here so an empty page costs no catalog listing, replay, lock or any other filesystem
+// work, and it is built per response so no two responses ever share a mutable instance.
+function emptyAnnotationCoverage() {
+  return { scope: 'store', complete: true, listingTruncated: false, listingFailed: false, projectLimitReached: false, projects: [] };
+}
+
 // Shared fold for lexical comparison and metadata filters: NFKC, then locale-independent
 // lowercasing. The semantic query is deliberately NOT folded (it goes raw to provider.embed).
 function fold(value) {
@@ -60,7 +73,7 @@ function deriveSupersession(scan) {
   for (const record of scan.entries) for (const id of record.supersedes ?? []) supersededKeys.add(`${record.projectKey} ${id}`);
   return { supersededKeys, complete: !scan.truncated && scan.corrupt === 0 };
 }
-export function createSearch({ store, provider = createProvider(), semanticSearch = true, usageTracking = true }) {
+export function createSearch({ store, provider = createProvider(), semanticSearch = true, usageTracking = true, annotations = false, knowledgeLayer = true }) {
   let degraded = false, lastMode = null, hitRecordingFailures = 0;
   let queue = Promise.resolve();
   // Serialize semantic operations for this instance: bounded CPU and no duplicate
@@ -133,6 +146,29 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
       snippet: e.body.replace(/\s+/g, ' ').slice(0, 240),
       ...(supersession ? { activeStatus: statusOf(e) } : {}),
     }));
+    // Annotation overlay (opt-in) joins strictly AFTER slicing: the page, its order, scores,
+    // totals and pagination are final, and only what is displayed alongside each hit changes.
+    // Subjects derive from the page in order and are projected in one batch before this
+    // request's hit appends; nothing here feeds back into the query, ranking, scan, pagination
+    // or semantic status. Neither an empty nor a disabled page makes any store call: the empty
+    // page attaches the vacuous coverage itself and the disabled page gets no overlay at all.
+    let annotationCoverage;
+    if (annotations && hits.length) {
+      const subjects = hits.map(hit => ({ projectKey: hit.projectKey, layer: hit.layer, id: hit.id }));
+      let projected;
+      try { projected = await store.projectAnnotations(subjects, { knowledgeLayer }); }
+      catch { projected = { states: [], annotationCoverage: ANNOTATION_SNAPSHOT_FAILED }; }
+      const states = new Map(projected.states.map(state => [`${state.projectKey} ${state.layer} ${state.id}`, state]));
+      for (const hit of hits) {
+        const state = states.get(`${hit.projectKey} ${hit.layer} ${hit.id}`);
+        hit.warnings = state?.warnings ?? [];
+        hit.related = state?.related ?? [];
+        hit.relatedTruncated = state?.relatedTruncated ?? false;
+      }
+      annotationCoverage = projected.annotationCoverage;
+    } else if (annotations) {
+      annotationCoverage = emptyAnnotationCoverage(); // empty page: vacuous coverage, still no listing, replay or lock
+    }
     if (usageTracking && query !== undefined) {
       // Automatic hit recording is observational (decision 10): failures are counted per
       // failed event — not per search — so the magnitude of degradation stays observable in
@@ -148,7 +184,8 @@ export function createSearch({ store, provider = createProvider(), semanticSearc
     const { entries: ignored, ...scanInfo } = scan;
     return { mode, degraded, hits, totalWithinScan: ranked.length, nextOffset: offset + hits.length < ranked.length ? offset + hits.length : null, scan: scanInfo,
       semantic: { considered: mode === 'hybrid' ? semanticCandidates : 0, truncated: mode === 'hybrid' && entries.length > 64 },
-      ...(supersession ? { supersessionComplete: supersession.complete } : {}) };
+      ...(supersession ? { supersessionComplete: supersession.complete } : {}),
+      ...(annotationCoverage !== undefined ? { annotationCoverage } : {}) };
   }
   return { search, status: () => ({ semanticSearch, embeddingSpace: provider.space, degraded, lastMode, hitRecordingFailures: usageTracking ? hitRecordingFailures : null }) };
 }
