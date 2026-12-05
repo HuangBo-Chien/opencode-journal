@@ -2,9 +2,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readdir, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import Plugin from '../src/index.mjs';
 import { tool } from '@opencode-ai/plugin/tool';
+import lockfile from 'proper-lockfile';
+
+// Revision-2 presentation fields, in contract order. The six annotation state fields follow projectKey, layer, id on a
+// read result, a search hit and an annotate confirmation state whenever annotations are enabled. The two rating fields
+// need BOTH annotations and usageTracking strictly true: `ratingCoverage` is always there on a successful read/search,
+// `rating` only when a positive-count rating aggregate was observed. Spelled out as literals, never imported.
+const ANNOTATION_FIELDS = ['warnings', 'related', 'relatedTruncated', 'warningDetails', 'verified', 'verifiedTruncated'];
+const RATING_FIELDS = ['rating', 'ratingCoverage'];
 
 async function fixture(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'opencode-journal-plugin-'));
@@ -502,15 +510,26 @@ test('annotations default off: no journal_annotate, and no annotation args, over
   const { plugin } = await fixture(t);
   assert.equal('journal_annotate' in plugin.tool, false);
   const write = await call(plugin, 'journal_write', { title: 'x', body: 'y alpha' });
+  let locks = 0;
+  const originalLock = lockfile.lock;
+  t.mock.method(lockfile, 'lock', (...args) => { locks++; return originalLock(...args); }); // every annotation or usage replay takes the shared lock
   const read = await call(plugin, 'journal_read', { id: write.id });
   assert.equal(read.ok, true);
-  assert.deepEqual(Object.keys(read).sort(), ['entry', 'layer', 'ok']); // no warnings/related/relatedTruncated/annotationCoverage
+  assert.deepEqual(Object.keys(read).sort(), ['entry', 'layer', 'ok']); // exactly the old keys: no annotation field, no annotationCoverage, no rating field
+  assert.equal(locks, 0); // a disabled read replays nothing: no annotation batch and no rating summary
   for (const args of [{}, { query: 'alpha' }, { tags: ['x'] }]) {
     const found = await call(plugin, 'journal_search', args);
     assert.equal(found.ok, true);
     assert.equal('annotationCoverage' in found, false);
-    for (const hit of found.hits) for (const key of ['warnings', 'related', 'relatedTruncated']) assert.equal(key in hit, false, key);
+    assert.equal('ratingCoverage' in found, false);
+    for (const hit of found.hits) for (const key of [...ANNOTATION_FIELDS, ...RATING_FIELDS]) assert.equal(key in hit, false, key);
   }
+  assert.equal(locks, 1); // only the query search's own hit append: legacy usage work, unchanged, and not evidence of an overlay replay
+  // A stored rating stays invisible while annotations are off, even with usage tracking on, and the read still replays nothing.
+  assert.equal((await call(plugin, 'journal_rate', { id: write.id, score: 5 })).recorded, true); // its append and its own summary replay are the only locks
+  const beforeRead = locks;
+  assert.deepEqual(Object.keys(await call(plugin, 'journal_read', { id: write.id })).sort(), ['entry', 'layer', 'ok']);
+  assert.equal(locks, beforeRead);
   const status = await call(plugin, 'journal_status');
   assert.deepEqual({ annotations: status.annotations, annotationEvents: status.annotationEvents, annotationCoverage: status.annotationCoverage },
     { annotations: false, annotationEvents: null, annotationCoverage: null });
@@ -523,15 +542,31 @@ test('annotations default off: no journal_annotate, and no annotation args, over
   assert.deepEqual(Object.keys(enabled.plugin.tool.journal_annotate.args).sort(), ['kind', 'marker', 'note', 'op', 'source', 'target', 'type']);
 });
 
-test('journal_annotate schema: flat args, strict knowledge-aware endpoints, enums are the store vocabulary', async t => {
+test('journal_annotate schema: flat args, strict knowledge-aware endpoints, the marker enum is the store marker vocabulary (the warnings plus verified), and the description states the revision-2 contract', async t => {
   const z = tool.schema;
   const { plugin } = await fixture(t, { annotations: true });
-  const { args } = plugin.tool.journal_annotate;
+  const { description, args } = plugin.tool.journal_annotate;
   assert.equal('layer' in args, false); // flat convention: a layer lives inside each endpoint only
   assert.deepEqual(args.kind.options, ['marker', 'link']);
   assert.deepEqual(args.op.options, ['add', 'remove']);
-  assert.deepEqual(args.marker.unwrap().options, ['outdated', 'contradictory', 'controversial']); // optional wrapper: the enum is its inner type
+  assert.deepEqual(args.marker.unwrap().options, ['outdated', 'contradictory', 'controversial', 'verified']); // optional wrapper: the enum is its inner type
   assert.deepEqual(args.type.unwrap().options, ['contradicts', 'supersedes', 'related', 'same-task']);
+  // The description advertises the four markers, the historical (never current) meaning of verified and a note on an add
+  // of either kind only, and keeps the authority/withdrawal, endpoint, attribution, coverage and ranking guidance verbatim.
+  for (const stated of [
+    'kind=marker flags source with marker (outdated, contradictory, controversial, verified)',
+    'verified is a historical, time-scoped claim about what was checked, not current verification',
+    'kind=link declares a directed edge source→target of type (contradicts, supersedes, related, same-task)',
+    'Either kind of add may carry an optional short note (for verified, the evidence checked); a remove carries none.',
+    'Any agent may add. For op=remove, an agent in writerAgents withdraws all prior opinions for that exact marker or directed edge (the result reports override:true); other agents withdraw only their own session/agent opinion. A later add can declare it again. Do not pass override as an argument.',
+    'Each endpoint defaults independently to the current project and the entries layer.',
+    'The host agent and session id are recorded as the owner.',
+    'Annotations never change search results, ranking or supersession — only what is displayed alongside a record — and coverage reports what retained log data was replayed, not a complete graph',
+  ]) assert.equal(description.includes(stated), true, stated);
+  assert.equal(description.includes('(outdated, contradictory, controversial)'), false); // the three-marker wording is gone
+  // The arg set is unchanged: seven arguments, and still no authority or attribution input of any kind.
+  assert.deepEqual(Object.keys(args).sort(), ['kind', 'marker', 'note', 'op', 'source', 'target', 'type']);
+  for (const name of ['override', 'overrideCapability', 'sid', 'agent', 'ts']) assert.equal(name in args, false, name);
   assert.ok('layer' in args.source.shape);
   assert.ok('layer' in args.target.unwrap().shape); // target is optional: the strict object is its inner type
   const id = 'a'.repeat(64), other = 'b'.repeat(64);
@@ -542,7 +577,13 @@ test('journal_annotate schema: flat args, strict knowledge-aware endpoints, enum
   assert.equal(source.safeParse({ id: 'not-hex' }).success, false);
   assert.equal(source.safeParse({ id, projectKey: 'not-hex' }).success, false);
   const schema = z.object(args);
-  assert.equal(schema.safeParse({ kind: 'marker', op: 'add', source: { id }, marker: 'outdated' }).success, true);
+  // Positives: every marker value — verified included, noted or not — and a note on a link add. Whether a remove may carry
+  // a note is a runtime rule (asserted through direct execute elsewhere): the schema is shared by both ops.
+  for (const marker of ['outdated', 'contradictory', 'controversial', 'verified']) {
+    assert.equal(schema.safeParse({ kind: 'marker', op: 'add', source: { id }, marker }).success, true, marker);
+    assert.equal(schema.safeParse({ kind: 'marker', op: 'add', source: { id }, marker, note: 'why' }).success, true, `${marker} with a note`);
+  }
+  assert.equal(schema.safeParse({ kind: 'marker', op: 'add', source: { id }, marker: 'verified', note: 'n'.repeat(256) }).success, true);
   assert.equal(schema.safeParse({ kind: 'link', op: 'remove', source: { id }, target: { id: other }, type: 'related' }).success, true);
   assert.equal(schema.safeParse({ kind: 'link', op: 'add', source: { id }, target: { id: other }, type: 'related', note: 'n'.repeat(256) }).success, true);
   for (const bad of [
@@ -552,13 +593,19 @@ test('journal_annotate schema: flat args, strict knowledge-aware endpoints, enum
     { kind: 'link', op: 'add', source: { id }, target: { id: other }, type: 'duplicate' },
     { kind: 'link', op: 'add', source: { id }, target: { id: other }, type: 'related', note: '' },
     { kind: 'link', op: 'add', source: { id }, target: { id: other }, type: 'related', note: 'n'.repeat(257) },
+    { kind: 'marker', op: 'add', source: { id }, marker: 'verified', note: '' },
+    { kind: 'marker', op: 'add', source: { id }, marker: 'verified', note: 'n'.repeat(257) },
+    { kind: 'marker', op: 'add', source: { id }, marker: 'verified', note: 5 },
     { kind: 'marker', op: 'add', source: { id, layer: 'wiki' }, marker: 'outdated' },
     { kind: 'marker', op: 'add', source: { id, sid: 'spoof' }, marker: 'outdated' }, // no attribution key in an endpoint
     { kind: 'link', op: 'add', source: { id }, target: other, type: 'related' },
   ]) assert.equal(schema.safeParse(bad).success, false, JSON.stringify(bad));
-  // The enum values are the store's frozen vocabulary, not copies maintained here.
+  // The enum values are the store's frozen vocabulary, not copies maintained here: the marker enum is the marker list, while
+  // the warning list stays frozen at its three values — verified is a marker value and never a warning.
   const store = await import('../src/store.mjs');
-  assert.deepEqual(args.marker.unwrap().options, store.ANNOTATION_WARNINGS);
+  assert.deepEqual(store.ANNOTATION_WARNINGS, ['outdated', 'contradictory', 'controversial']);
+  assert.deepEqual(store.ANNOTATION_MARKERS, ['outdated', 'contradictory', 'controversial', 'verified']);
+  assert.deepEqual(args.marker.unwrap().options, store.ANNOTATION_MARKERS);
   assert.deepEqual(args.type.unwrap().options, store.ANNOTATION_LINK_TYPES);
   // knowledgeLayer=false omits the nested endpoint layer exactly like the existing layer args, and a
   // direct execute still passing one — even as an explicit undefined key — fails with INVALID_LAYER_OPTION.
@@ -586,7 +633,196 @@ test('annotations:true empty search page reports the vacuous coverage through th
   const hit = await call(enabled.plugin, 'journal_search', { query: 'alpha' });
   assert.deepEqual(hit.hits.map(h => h.id), [write.id]);
   assert.equal(hit.annotationCoverage.scope, 'store'); // a nonempty page: the store's own coverage
+  assert.deepEqual(Object.keys(hit.hits[0]), ['id', 'projectKey', 'layer', 'title', 'createdAt', 'tags', 'files', 'score', 'snippet', ...ANNOTATION_FIELDS]); // the six presentation fields, in contract order, after the hit
+  for (const found of [empty, again, hit]) { // usage tracking off: the rating gate is closed — no rating field anywhere
+    assert.equal('ratingCoverage' in found, false);
+    for (const h of found.hits) assert.equal('rating' in h, false);
+  }
   const off = await fixture(t, { usageTracking: false });
   await call(off.plugin, 'journal_write', { title: 'x', body: 'y alpha' });
   assert.equal('annotationCoverage' in await call(off.plugin, 'journal_search', { tags: ['no-such-tag'] }), false); // disabled: unchanged
+});
+
+test('rating summaries need BOTH annotations and usageTracking strictly true: read and search agree for every combination, an explicit undefined included, and a closed gate does no rating work', async t => {
+  let locks = 0;
+  const originalLock = lockfile.lock;
+  t.mock.method(lockfile, 'lock', (...args) => { locks++; return originalLock(...args); }); // every annotation or usage replay takes the shared lock
+  const { root } = await fixture(t); // only its root: every switch combination gets a fresh instance below
+  const dataDir = join(root, 'data');
+  const seed = await Plugin({ directory: root, worktree: root }, { dataDir, semanticSearch: false });
+  const write = await call(seed, 'journal_write', { title: 'x', body: 'y alpha' });
+  assert.equal((await call(seed, 'journal_rate', { id: write.id, score: 5 })).recorded, true); // a stored rating exists whatever the later switches say
+  const projectKey = write.projectKey;
+  const rating = (await call(seed, 'journal_stats')).items.find(item => item.id === write.id).ratings; // the legacy aggregate, as journal_stats reports it
+  assert.deepEqual(rating, { count: 1, avg: 5, last: { score: 5, agent: 'lead', ts: rating.last.ts } });
+  for (const annotations of [true, false, undefined]) for (const usageTracking of [true, false, undefined]) {
+    const label = `annotations=${annotations} usageTracking=${usageTracking}`;
+    const plugin = await Plugin({ directory: root, worktree: root }, { dataDir, semanticSearch: false, annotations, usageTracking });
+    const on = annotations === true && usageTracking === true; // the one gate, evaluated identically on the read and the search path
+    // The legacy coverage this instance is about to see, taken before the read (status replays under the same lock).
+    const usage = usageTracking ? (await call(plugin, 'journal_status')).usageCoverage : null;
+    const before = locks;
+    const read = await call(plugin, 'journal_read', { id: write.id });
+    const readLocks = locks - before;
+    const found = await call(plugin, 'journal_search', { query: 'alpha' });
+    assert.equal(found.hits.length, 1, label);
+    for (const result of [read, found.hits[0]]) assert.equal('rating' in result, on, `${label}: rating`);
+    for (const result of [read, found]) assert.equal('ratingCoverage' in result, on, `${label}: ratingCoverage`);
+    assert.equal('ratingCoverage' in found.hits[0], false, label); // coverage is reported once per response, never on a hit
+    for (const field of RATING_FIELDS) assert.equal(field in await call(plugin, 'journal_status'), false, `${label}: status ${field}`); // never on status
+    for (const field of ANNOTATION_FIELDS) assert.equal(field in read, annotations === true, `${label}: ${field}`);
+    // A read costs one lock for the annotation batch and exactly one more — the rating replay — when the gate is open; a closed gate does none.
+    assert.equal(readLocks, (annotations === true ? 1 : 0) + (on ? 1 : 0), label);
+    if (!on) continue;
+    const coverage = { projects: [{ projectKey, status: 'observed', replayed: usage.replayed, filesConsidered: usage.filesConsidered }] };
+    assert.deepEqual([read.rating, found.hits[0].rating], [rating, rating], label); // exactly the legacy aggregate
+    assert.deepEqual([read.ratingCoverage, found.ratingCoverage], [coverage, coverage], label); // the search's replay precedes its own hit append
+  }
+});
+
+test('both switches on: read and search carry the legacy rating aggregate and its coverage in exact key order, the annotation replay precedes the rating replay and both precede the hit append, and annotate, rate, stats and status gain no rating field', async t => {
+  let locks = 0, held = 0, peak = 0;
+  const originalLock = lockfile.lock;
+  t.mock.method(lockfile, 'lock', async (...args) => { // counted, and never nested: at most one usage lock is held at a time
+    locks++; held++; peak = Math.max(peak, held);
+    const release = await originalLock(...args);
+    return async () => { await release(); held--; };
+  });
+  const { root, plugin } = await fixture(t, { annotations: true });
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y alpha' });
+  const key = write.projectKey, home = join(root, 'data', 'projects', key);
+  // No rating observed yet: ratingCoverage is on every successful read, rating is not.
+  let before = locks;
+  const unrated = await call(plugin, 'journal_read', { id: write.id });
+  assert.deepEqual(Object.keys(unrated), ['ok', 'entry', 'layer', ...ANNOTATION_FIELDS, 'annotationCoverage', 'ratingCoverage']);
+  assert.deepEqual([unrated.warnings, unrated.related, unrated.relatedTruncated, unrated.warningDetails, unrated.verified, unrated.verifiedTruncated], [[], [], false, [], [], false]);
+  assert.deepEqual(unrated.ratingCoverage, { projects: [{ projectKey: key, status: 'observed', replayed: 0, filesConsidered: 0 }] });
+  assert.equal(locks - before, 2); // the annotation batch, then the rating replay
+  before = locks;
+  const empty = await call(plugin, 'journal_search', { tags: ['no-such-tag'] });
+  assert.deepEqual(Object.keys(empty), ['ok', 'mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'annotationCoverage', 'ratingCoverage']);
+  assert.deepEqual(empty.ratingCoverage, { projects: [] }); // an empty enabled page: fresh, empty, zero projection work
+  assert.equal(locks - before, 0);
+  // One real rating: the read and the hit show exactly the aggregate journal_rate reports.
+  const rating = (await call(plugin, 'journal_rate', { id: write.id, score: 4 })).summary.ratings;
+  assert.deepEqual(Object.keys(rating), ['count', 'avg', 'last']);
+  assert.deepEqual([rating.count, rating.avg, rating.last.score, rating.last.agent], [1, 4, 4, 'lead']);
+  const fs = (await import('node:fs/promises')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const realOpen = fs.open, log = join(home, 'usage.jsonl'), opens = [];
+  const spy = t.mock.method(fs, 'open', (...args) => { if (resolve(String(args[0])) === resolve(log)) opens.push(args[1]); return realOpen(...args); });
+  syncBuiltinESMExports(); // the store's named fs imports now follow the mock
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  before = locks; opens.length = 0;
+  const read = await call(plugin, 'journal_read', { id: write.id });
+  assert.deepEqual(opens, ['r', 'r']); // annotation replay first, rating replay second
+  assert.deepEqual(Object.keys(read), ['ok', 'entry', 'layer', ...ANNOTATION_FIELDS, 'annotationCoverage', 'rating', 'ratingCoverage']); // rating after annotationCoverage, ratingCoverage last
+  assert.deepEqual(read.rating, rating);
+  assert.deepEqual(read.ratingCoverage, { projects: [{ projectKey: key, status: 'observed', replayed: 1, filesConsidered: 1 }] });
+  assert.equal(locks - before, 2);
+  before = locks; opens.length = 0;
+  const found = await call(plugin, 'journal_search', { query: 'alpha' });
+  assert.deepEqual(opens, ['r', 'r', 'a+']); // annotation batch, rating replay, and only then this search's own hit append
+  assert.deepEqual(Object.keys(found), ['ok', 'mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'annotationCoverage', 'ratingCoverage']);
+  assert.deepEqual(Object.keys(found.hits[0]), ['id', 'projectKey', 'layer', 'title', 'createdAt', 'tags', 'files', 'score', 'snippet', ...ANNOTATION_FIELDS, 'rating']); // rating after the annotation fields
+  assert.deepEqual(found.hits[0].rating, rating);
+  assert.deepEqual(found.ratingCoverage, { projects: [{ projectKey: key, status: 'observed', replayed: 1, filesConsidered: 1 }] }); // read before this search's own hit append
+  assert.equal(locks - before, 3);
+  // No rating field on annotate, rate, stats or status, and none on a missing read — which replays nothing.
+  const results = [
+    await call(plugin, 'journal_annotate', { kind: 'marker', op: 'add', source: { id: write.id }, marker: 'verified' }),
+    await call(plugin, 'journal_rate', { id: write.id, score: 5 }),
+    await call(plugin, 'journal_stats'), await call(plugin, 'journal_status'),
+  ];
+  for (const result of results) for (const field of RATING_FIELDS) assert.equal(field in result, false, field);
+  before = locks;
+  assert.deepEqual(await call(plugin, 'journal_read', { id: 'f'.repeat(64) }), { ok: false, code: 'JOURNAL_NOT_FOUND' });
+  assert.equal(locks, before);
+  assert.equal(peak, 1);
+  assert.equal((await readdir(home)).includes('usage.lock'), false); // no lock residue
+});
+
+test('rating coverage is honest about a capped replay — truncated with the partial aggregate still shown — and about a refused replay — unavailable with null counters — without hiding the read or the hit or counting a hit failure', async t => {
+  const { root, plugin } = await fixture(t, { annotations: true });
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y alpha' });
+  const key = write.projectKey, home = join(root, 'data', 'projects', key);
+  const line = (t, id, extra) => JSON.stringify({ t, id, layer: 'entries', sid: 's1', agent: 'lead', ts: '2026-10-17T00:00:00.000Z', ...extra });
+  const filler = 'b'.repeat(64);
+  // 20,100 valid legacy events against the 20,000-event replay budget. Two ratings exist for the record: the older one
+  // (score 1, first line of the older generation) falls outside the window, the newer one (score 5) is inside it.
+  await writeFile(join(home, 'usage.1.jsonl'), [line('rate', write.id, { score: 1 }), ...Array.from({ length: 19999 }, () => line('hit', filler, { q: true }))].join('\n') + '\n');
+  await writeFile(usagePath(root, key), [...Array.from({ length: 99 }, () => line('hit', filler, { q: true })), line('rate', write.id, { score: 5 })].join('\n') + '\n');
+  const rating = { count: 1, avg: 5, last: { score: 5, agent: 'lead', ts: '2026-10-17T00:00:00.000Z' } }; // the partial aggregate: never the lifetime count
+  const coverage = { projects: [{ projectKey: key, status: 'truncated', replayed: 20000, filesConsidered: 2 }] };
+  const read = await call(plugin, 'journal_read', { id: write.id });
+  assert.equal(read.ok, true);
+  assert.deepEqual([read.rating, read.ratingCoverage], [rating, coverage]);
+  const found = await call(plugin, 'journal_search', { query: 'alpha' });
+  assert.deepEqual([found.hits.length, found.hits[0].rating, found.ratingCoverage], [1, rating, coverage]);
+  assert.equal(found.annotationCoverage.complete, false); // the annotation replay has its own, smaller window: reported separately, never borrowed
+  assert.equal((await call(plugin, 'journal_status')).usageEvents, 20000); // the legacy view agrees: the replayed count, not 20,100
+  // A refused replay (the shared usage lock is refused for exactly the rating replay, the second acquisition of that home)
+  // is unavailable — null counters and no rating — while the annotation overlay, the read and the hit stay.
+  const originalLock = lockfile.lock;
+  const refusing = () => {
+    let attempts = 0;
+    return t.mock.method(lockfile, 'lock', (...args) => {
+      if (resolve(String(args[0])) === resolve(home) && ++attempts === 2) return Promise.reject(Object.assign(Error('ELOCKED'), { code: 'ELOCKED' }));
+      return originalLock(...args);
+    });
+  };
+  const unavailable = { projects: [{ projectKey: key, status: 'unavailable', replayed: null, filesConsidered: null }] };
+  const readRefusal = refusing();
+  const degraded = await call(plugin, 'journal_read', { id: write.id });
+  readRefusal.mock.restore();
+  assert.deepEqual([degraded.ok, 'rating' in degraded, degraded.ratingCoverage, degraded.annotationCoverage.scope], [true, false, unavailable, 'store']);
+  const searchRefusal = refusing();
+  const stillFound = await call(plugin, 'journal_search', { query: 'alpha' });
+  searchRefusal.mock.restore();
+  assert.deepEqual([stillFound.ok, stillFound.hits.length, 'rating' in stillFound.hits[0], stillFound.ratingCoverage, stillFound.annotationCoverage.scope], [true, 1, false, unavailable, 'store']);
+  assert.equal((await call(plugin, 'journal_status')).hitRecordingFailures, 0); // a rating failure is not a hit-recording failure
+});
+
+test('journal_annotate through the real tool: a marker add may carry a redacted note and verified is a positive attestation — confirmation states carry provenance without the session id, and a note on a remove or a spoofed field is refused with nothing appended', async t => {
+  const { root, plugin } = await fixture(t, { annotations: true });
+  const write = await call(plugin, 'journal_write', { title: 'x', body: 'y' });
+  const key = write.projectKey, id = write.id;
+  const source = { projectKey: key, layer: 'entries', id };
+  const note = 'Recheck the dependency assumptions; password=[REDACTED]'; // trimmed, then redacted
+  const noted = await call(plugin, 'journal_annotate', { kind: 'marker', op: 'add', source: { id }, marker: 'outdated', note: '  Recheck the dependency assumptions; password: hunter2  ' }, 'researcher');
+  assert.deepEqual(Object.keys(noted).sort(), ['annotationCoverage', 'ok', 'recorded', 'source', 'states']);
+  assert.equal(noted.recorded, true);
+  const [line] = await usageLines(root, key);
+  assert.deepEqual(Object.keys(line), ['t', 'op', 'source', 'marker', 'note', 'sid', 'agent', 'ts']); // the note sits before the stamps
+  assert.deepEqual([line.note, line.sid, line.agent], [note, 'test-session', 'researcher']);
+  const detail = { marker: 'outdated', agent: 'researcher', at: line.ts, holderCount: 1, note };
+  assert.deepEqual(noted.states, [{ ...source, warnings: ['outdated'], related: [], relatedTruncated: false, warningDetails: [detail], verified: [], verifiedTruncated: false }]);
+  assert.deepEqual(Object.keys(noted.states[0]), ['projectKey', 'layer', 'id', ...ANNOTATION_FIELDS]);
+  assert.equal(JSON.stringify(noted.states).includes('test-session'), false); // the session id is identity only, never displayed
+  const verified = await call(plugin, 'journal_annotate', { kind: 'marker', op: 'add', source: { id }, marker: 'verified', note: 'Against commit abc; 190/190 tests' }, 'researcher');
+  const second = (await usageLines(root, key))[1];
+  assert.deepEqual(verified.states[0].verified, [{ agent: 'researcher', at: second.ts, note: 'Against commit abc; 190/190 tests' }]); // {agent, at, note}: one row
+  assert.deepEqual(verified.states[0].warnings, ['outdated']); // verified is an attestation, never a warning, and clears nothing
+  assert.deepEqual(verified.states[0].warningDetails, [detail]);
+  // The read shows the same provenance.
+  const read = await call(plugin, 'journal_read', { id });
+  assert.deepEqual([read.warningDetails, read.verified], [[detail], verified.states[0].verified]);
+  // Runtime rules the shared schema cannot state: no note on a remove (ordinary or by a writer), a well-formed nonblank
+  // bounded note, no target on a marker, a known marker, and no stamp or authority argument — writer and non-writer alike.
+  const log = await readFile(usagePath(root, key));
+  const remove = { kind: 'marker', op: 'remove', source: { id }, marker: 'verified' };
+  const add = { kind: 'marker', op: 'add', source: { id }, marker: 'verified' };
+  const cases = [
+    [{ ...remove, note: 'why' }, 'INVALID_ANNOTATION'], [{ ...remove, marker: 'outdated', note: 'why' }, 'INVALID_ANNOTATION'],
+    [{ ...add, note: '   ' }, 'INVALID_NOTE'], [{ ...add, note: 'n'.repeat(257) }, 'INVALID_NOTE'],
+    [{ ...add, target: { id: 'b'.repeat(64) } }, 'INVALID_ANNOTATION'], [{ ...add, marker: 'stale' }, 'INVALID_ANNOTATION'],
+    [{ ...add, sid: 'spoof' }, 'INVALID_ANNOTATION'], [{ ...add, agent: 'spoof' }, 'INVALID_ANNOTATION'],
+    [{ ...add, ts: '2026-01-01T00:00:00.000Z' }, 'INVALID_ANNOTATION'], [{ ...add, override: true }, 'INVALID_ANNOTATION'],
+  ];
+  for (const [args, code] of cases) for (const agent of ['lead', 'researcher']) {
+    assert.deepEqual(await call(plugin, 'journal_annotate', args, agent), { ok: false, code }, `${agent} ${JSON.stringify(args)}`);
+  }
+  assert.equal((await usageLines(root, key)).length, 2);
+  assert.ok((await readFile(usagePath(root, key))).equals(log)); // the log bytes are unchanged: not one refusal appended
+  assert.equal((await readdir(join(root, 'data', 'projects', key))).includes('usage.lock'), false); // and no lock was left behind
 });

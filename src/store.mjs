@@ -18,8 +18,12 @@ export const DEFAULT_DATA_DIR = join(homedir(), '.config', 'opencode', 'opencode
 
 // Annotation vocabulary, frozen, in output/display order. Warnings are reader opinions declared
 // on a record; link types order the `related` list. `contradictory` is also projected from an
-// observed active `contradicts` edge at either endpoint.
+// observed active `contradicts` edge at either endpoint. Markers are everything a reader may
+// declare on one record: the warnings in their order plus `verified`, a positive time-scoped
+// attestation that is a marker value and never a warning (`warnings` derives from the warnings
+// alone). Both runtime and replay validation accept exactly the marker list.
 export const ANNOTATION_WARNINGS = Object.freeze(['outdated', 'contradictory', 'controversial']);
+export const ANNOTATION_MARKERS = Object.freeze([...ANNOTATION_WARNINGS, 'verified']);
 export const ANNOTATION_LINK_TYPES = Object.freeze(['contradicts', 'supersedes', 'related', 'same-task']);
 // One serialized annotation line may not exceed this many UTF-8 bytes excluding the newline.
 // The declared field bounds serialize to at most ≈4,314 bytes (six-byte JSON escapes per code
@@ -30,6 +34,7 @@ const MAX_ANNOTATION_SESSION = 256;
 const MAX_ANNOTATION_AGENT = 128;
 const MAX_ANNOTATION_PROJECTS = 8;
 const MAX_RELATED = 20;
+const MAX_VERIFIED = 20; // displayed surviving `verified` attestations per subject, newest append first
 const ANNOTATION_ARGS = ['kind', 'op', 'source', 'target', 'marker', 'type', 'note'];
 const CANONICAL_ARCHIVE = /^usage\.([1-9]\d*)\.jsonl$/; // positive canonical decimal generation
 const ARCHIVE_SHAPED = /^usage\.\d+\.jsonl$/; // numeric but possibly noncanonical: a skipped file
@@ -260,7 +265,10 @@ function wireEndpoint(value) {
 // ('required') alone and only as the literal true: the capability-checked annotate route stamps it
 // after this raw validation, so no raw append can pre-stamp it — not even as a non-enumerable
 // property — and no add carries it whatever the value. Its absence is the ordinary actor-only
-// behavior every field-less line keeps.
+// behavior every field-less line keeps. The other optional key, note, rides on an add of either
+// kind alone (never a remove, ordinary or override) and sits right after the declaration's own
+// keys, before the stamps: marker line order t, op, source, marker, [note,] sid, agent, ts
+// [, override].
 function wireDeclaration(value, attribution) {
   if (!isPlainObject(value)) throw Error('INVALID_ANNOTATION');
   if (value.t !== 'marker' && value.t !== 'link') throw Error('INVALID_ANNOTATION');
@@ -269,21 +277,23 @@ function wireDeclaration(value, attribution) {
   const attributionKeys = attribution === 'required' ? ['sid', 'agent', 'ts'] : [];
   const override = attribution === 'required' && value.op === 'remove' && 'override' in value;
   if (override && value.override !== true) throw Error('INVALID_ANNOTATION');
-  const allowed = new Set([...required, ...(value.t === 'link' && value.op === 'add' ? ['note'] : []), ...attributionKeys, ...(override ? ['override'] : [])]);
+  const allowed = new Set([...required, ...(value.op === 'add' ? ['note'] : []), ...attributionKeys, ...(override ? ['override'] : [])]);
   // Every own key, enumerable or not: Object.keys would let a hidden property — an override, which the
   // raw branch must always refuse — slip past the allowlist. Replayed lines are JSON, whose own keys
   // all enumerate, so this changes nothing there.
   for (const key of Reflect.ownKeys(value)) if (!allowed.has(key)) throw Error('INVALID_ANNOTATION');
   for (const key of [...required, ...attributionKeys]) if (!(key in value)) throw Error('INVALID_ANNOTATION');
   const source = wireEndpoint(value.source);
+  let declaration;
   if (value.t === 'marker') {
-    if (!ANNOTATION_WARNINGS.includes(value.marker)) throw Error('INVALID_ANNOTATION');
-    return { t: 'marker', op: value.op, source, marker: value.marker, ...(override ? { override: true } : {}) };
+    if (!ANNOTATION_MARKERS.includes(value.marker)) throw Error('INVALID_ANNOTATION');
+    declaration = { t: 'marker', op: value.op, source, marker: value.marker, ...(override ? { override: true } : {}) };
+  } else {
+    const target = wireEndpoint(value.target);
+    if (!ANNOTATION_LINK_TYPES.includes(value.type)) throw Error('INVALID_ANNOTATION');
+    if (sameEndpoint(source, target)) throw Error('INVALID_ANNOTATION'); // an exact full-identity self-link
+    declaration = { t: 'link', op: value.op, source, target, type: value.type, ...(override ? { override: true } : {}) };
   }
-  const target = wireEndpoint(value.target);
-  if (!ANNOTATION_LINK_TYPES.includes(value.type)) throw Error('INVALID_ANNOTATION');
-  if (sameEndpoint(source, target)) throw Error('INVALID_ANNOTATION'); // an exact full-identity self-link
-  const declaration = { t: 'link', op: value.op, source, target, type: value.type, ...(override ? { override: true } : {}) };
   if (value.note !== undefined) {
     // A stored note is exactly the trimmed, redacted, bounded text; anything else is not a note.
     if (typeof value.note !== 'string' || !value.note.trim() || value.note !== value.note.trim() || value.note.length > MAX_ANNOTATION_NOTE || !value.note.isWellFormed()) throw Error('INVALID_NOTE');
@@ -376,6 +386,23 @@ async function replayAnnotations(dir, key, maxEvents, maxBytes) {
   events.reverse();
   row.replayed = events.length;
   return { events, row };
+}
+
+// Presentation fields of one annotation state, in their exact order and with fresh defaults for a
+// state that lacks them (an empty, failed or partial projection). Pure: it reads `state` and
+// writes nothing. Every presentation path shares it — store initialization and reset, the annotate
+// confirmation, the host read and the search join — so the six keys never diverge. The three
+// provenance fields fail open to [], [] and false exactly like the original three; the existing
+// coverage, not these defaults, distinguishes a failed replay from an observed absence.
+export function annotationFields(state) {
+  return {
+    warnings: state?.warnings ?? [],
+    related: state?.related ?? [],
+    relatedTruncated: state?.relatedTruncated ?? false,
+    warningDetails: state?.warningDetails ?? [],
+    verified: state?.verified ?? [],
+    verifiedTruncated: state?.verifiedTruncated ?? false,
+  };
 }
 
 // annotationOverrideCapability is the private symbol the host provisions for this store. Identity
@@ -738,18 +765,22 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     if (args.op !== 'add' && args.op !== 'remove') throw Error('INVALID_ANNOTATION');
     const present = key => args[key] !== undefined;
     const source = endpointArg(args.source, knowledgeLayer);
+    let declaration;
     if (args.kind === 'marker') {
-      if (present('target') || present('type') || present('note')) throw Error('INVALID_ANNOTATION');
-      if (!ANNOTATION_WARNINGS.includes(args.marker)) throw Error('INVALID_ANNOTATION');
-      return { t: 'marker', op: args.op, source, marker: args.marker };
+      if (present('target') || present('type')) throw Error('INVALID_ANNOTATION');
+      if (!ANNOTATION_MARKERS.includes(args.marker)) throw Error('INVALID_ANNOTATION');
+      declaration = { t: 'marker', op: args.op, source, marker: args.marker };
+    } else {
+      if (present('marker')) throw Error('INVALID_ANNOTATION');
+      const target = endpointArg(args.target, knowledgeLayer);
+      if (!ANNOTATION_LINK_TYPES.includes(args.type)) throw Error('INVALID_ANNOTATION');
+      if (sameEndpoint(source, target)) throw Error('INVALID_ANNOTATION');
+      declaration = { t: 'link', op: args.op, source, target, type: args.type };
     }
-    if (present('marker')) throw Error('INVALID_ANNOTATION');
-    const target = endpointArg(args.target, knowledgeLayer);
-    if (!ANNOTATION_LINK_TYPES.includes(args.type)) throw Error('INVALID_ANNOTATION');
-    if (sameEndpoint(source, target)) throw Error('INVALID_ANNOTATION');
-    const declaration = { t: 'link', op: args.op, source, target, type: args.type };
+    // One bounded note path for an add of either kind (a marker's reason or the evidence a
+    // `verified` attestation checked). A retraction carries none, ordinary or override.
     if (present('note')) {
-      if (args.op === 'remove') throw Error('INVALID_ANNOTATION'); // a retraction carries no note
+      if (args.op === 'remove') throw Error('INVALID_ANNOTATION');
       const note = redact(text(args.note, 'NOTE', MAX_ANNOTATION_NOTE));
       if (note.length > MAX_ANNOTATION_NOTE) throw Error('INVALID_NOTE'); // redaction may expand
       declaration.note = note;
@@ -775,6 +806,8 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     const declaration = wireDeclaration(event, 'none');
     if (declaration.source.projectKey !== key) throw Error('INVALID_ANNOTATION'); // the source's home owns the event
     const { sid, agent } = annotationContext(context);
+    // A raw note of either kind (marker or link) is redacted again and must still fit the bound;
+    // this completes before any endpoint is resolved.
     if (declaration.note !== undefined) {
       declaration.note = redact(declaration.note);
       if (declaration.note.length > MAX_ANNOTATION_NOTE) throw Error('INVALID_NOTE');
@@ -813,10 +846,11 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     else await store.appendUsage(declaration.source.projectKey, declaration, context);
     const subjects = [declaration.source, ...(declaration.target ? [declaration.target] : [])];
     // The append alone defines success: a projection failure degrades to the shared fallback and
-    // never becomes a write failure or a retry instruction.
+    // never becomes a write failure or a retry instruction. The fallback states carry all six
+    // presentation fields, freshly defaulted.
     let projected;
     try { projected = await store.projectAnnotations(subjects, { knowledgeLayer }); }
-    catch { projected = { states: subjects.map(subject => ({ ...subject, warnings: [], related: [], relatedTruncated: false })), annotationCoverage: SNAPSHOT_FAILED }; }
+    catch { projected = { states: subjects.map(subject => ({ ...subject, ...annotationFields() })), annotationCoverage: SNAPSHOT_FAILED }; }
     // override is reported last, for a successfully appended override only — after a failed projection too.
     return { recorded: true, source: declaration.source, ...(declaration.target ? { target: declaration.target } : {}), ...projected, ...(override ? { override: true } : {}) };
   }
@@ -837,17 +871,20 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     });
   }
   // Fold the incident declarations in append order per home (every marker or edge key lives in
-  // exactly one home, so no cross-log ordering is needed). Last op wins per opinion key
+  // exactly one home, so no cross-log ordering is needed). Links keep last op wins per opinion key
   // JSON.stringify([sid, agent]), like usageSummary: a remove withdraws only that opinion and
-  // never inherits an older note. An override remove (override:true) instead clears every opinion
-  // for that one exact key at that point — never another marker, type, endpoint or the reverse
-  // edge — so a later add by any actor, one it cleared included, is live again. Opinions are
-  // observational overlays only.
+  // never inherits an older note. A marker key instead keeps its surviving adds, each with its
+  // append ordinal: a later add by the same actor replaces the attribution and the note entirely,
+  // and an ordinary remove deletes only that actor's live add (an older surviving add by another
+  // actor then shows again). An override remove (override:true) instead clears every opinion for
+  // that one exact key at that point — never another marker, type, endpoint or the reverse edge —
+  // so a later add by any actor, one it cleared included, is live again. `outdated` and `verified`
+  // are separate keys: neither clears the other. Opinions are observational overlays only.
   function foldAnnotations(subjects, states, replayed, knowledgeLayer) {
     const wanted = new Set(subjects.map(endpointKey));
-    const markers = new Map(); // subject key → Map(marker → Map(actor → op))
+    const markers = new Map(); // subject key → Map(marker → Map(actor key → surviving add))
     const edges = new Map(); // edge key → { source, target, sourceKey, targetKey, type, opinions }
-    let index = 0;
+    let index = 0; // append ordinal within what the bounded replays retained: oldest first
     for (const events of replayed.values()) for (const event of events) {
       if (!visibleUnder(event, knowledgeLayer)) continue;
       const sourceKey = endpointKey(event.source);
@@ -857,8 +894,10 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
         if (!byMarker) markers.set(sourceKey, byMarker = new Map());
         let opinions = byMarker.get(event.marker);
         if (!opinions) byMarker.set(event.marker, opinions = new Map());
+        const actor = JSON.stringify([event.sid, event.agent]);
         if (event.override) opinions.clear(); // this exact marker on this exact identity, nothing else
-        else opinions.set(JSON.stringify([event.sid, event.agent]), event.op);
+        else if (event.op === 'remove') opinions.delete(actor); // that actor's live add only
+        else opinions.set(actor, { index, agent: event.agent, ts: event.ts, note: event.note });
       } else {
         const targetKey = endpointKey(event.target);
         if (!wanted.has(sourceKey) && !wanted.has(targetKey)) continue;
@@ -870,9 +909,33 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
       }
       index++;
     }
+    // Defense in depth: a note from disk is redacted again and never displayed past the bound. One
+    // that would expand past it is omitted and no older or other note is substituted for it.
+    const withNote = (row, add) => {
+      if (add.note !== undefined) {
+        const note = redact(add.note);
+        if (note.length <= MAX_ANNOTATION_NOTE) row.note = note;
+      }
+      return row;
+    };
+    // The surviving adds of one marker key, newest append first — chosen by append ordinal alone,
+    // never by a timestamp, which may repeat or run backwards, nor by map order, which a
+    // same-actor re-add does not move.
+    const surviving = (byMarker, marker) => [...(byMarker.get(marker) ?? new Map()).values()].sort((a, b) => b.index - a.index);
     subjects.forEach((subject, i) => {
       const key = endpointKey(subject), state = states[i], warnings = new Set(), related = [];
-      for (const [marker, opinions] of markers.get(key) ?? []) if ([...opinions.values()].includes('add')) warnings.add(marker);
+      const byMarker = markers.get(key) ?? new Map();
+      // One row per explicit warning in the fixed enum order: its latest surviving add plus the
+      // number of observed surviving actor keys. An edge-only `contradictory` has no row, and a
+      // row's detail is explicit-marker-only even when the edge form is present as well.
+      state.warningDetails = [];
+      for (const marker of ANNOTATION_WARNINGS) {
+        const holds = surviving(byMarker, marker);
+        if (!holds.length) continue;
+        warnings.add(marker);
+        const [add] = holds;
+        state.warningDetails.push(withNote({ marker, agent: add.agent, at: add.ts, holderCount: holds.length }, add));
+      }
       for (const edge of edges.values()) {
         const active = [...edge.opinions.values()].filter(opinion => opinion.op === 'add');
         if (!active.length) continue; // withdrawn by every declaring opinion: no visible state
@@ -882,12 +945,15 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
         // The most recent surviving add owns the note; if that add has none, the edge shows none.
         const newest = active.reduce((a, b) => (b.index > a.index ? b : a));
         const relation = { ...(outgoing ? edge.target : edge.source), type: edge.type, direction: outgoing ? 'outgoing' : 'incoming' };
-        if (newest.note !== undefined) {
-          const note = redact(newest.note); // defense in depth: never widen a projected note past the bound
-          if (note.length <= MAX_ANNOTATION_NOTE) relation.note = note;
-        }
+        withNote(relation, newest);
         related.push(relation);
       }
+      // `verified` is an attestation, never a warning: at most 20 surviving holders, newest append
+      // first, and a flag whenever one more was observed. The session id is identity only and is
+      // never displayed, so identical-looking stamps from different sessions stay separate.
+      const attestations = surviving(byMarker, 'verified');
+      state.verified = attestations.slice(0, MAX_VERIFIED).map(add => withNote({ agent: add.agent, at: add.ts }, add));
+      state.verifiedTruncated = attestations.length > MAX_VERIFIED; // a display bound, apart from replay completeness
       state.warnings = ANNOTATION_WARNINGS.filter(warning => warnings.has(warning));
       related.sort((a, b) => ANNOTATION_LINK_TYPES.indexOf(a.type) - ANNOTATION_LINK_TYPES.indexOf(b.type)
         || (a.direction === b.direction ? 0 : a.direction === 'outgoing' ? -1 : 1)
@@ -910,7 +976,8 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
   async function projectAnnotations(subjects, { knowledgeLayer = true } = {}) {
     if (!Array.isArray(subjects)) throw Error('INVALID_ANNOTATION');
     const list = subjects.map(subjectEndpoint); // internal callers pass record identities; malformed is a bug
-    const states = list.map(subject => ({ ...subject, warnings: [], related: [], relatedTruncated: false }));
+    // State key order: projectKey, layer, id, then the six presentation fields.
+    const states = list.map(subject => ({ ...subject, ...annotationFields() }));
     const annotationCoverage = { scope: 'store', complete: true, listingTruncated: false, listingFailed: false, projectLimitReached: false, projects: [] };
     if (!list.length) return { states, annotationCoverage }; // empty page: vacuous coverage, no filesystem work
     try {
@@ -940,8 +1007,8 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
       foldAnnotations(list, states, replayed, knowledgeLayer);
       return { states, annotationCoverage };
     } catch {
-      // Global snapshot failure: empty observations plus the shared fail-open coverage, never a throw.
-      for (const state of states) { state.warnings = []; state.related = []; state.relatedTruncated = false; }
+      // Global snapshot failure: fresh empty observations plus the shared fail-open coverage, never a throw.
+      for (const state of states) Object.assign(state, annotationFields());
       return { states, annotationCoverage: { ...SNAPSHOT_FAILED } };
     }
   }

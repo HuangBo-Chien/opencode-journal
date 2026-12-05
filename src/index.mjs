@@ -1,6 +1,6 @@
 import { tool } from '@opencode-ai/plugin/tool';
-import { createStore, DEFAULT_DATA_DIR, MAX_SOURCES, MAX_SUPERSEDES, ANNOTATION_WARNINGS, ANNOTATION_LINK_TYPES } from './store.mjs';
-import { createSearch, ANNOTATION_SNAPSHOT_FAILED } from './search.mjs';
+import { createStore, DEFAULT_DATA_DIR, MAX_SOURCES, MAX_SUPERSEDES, ANNOTATION_MARKERS, ANNOTATION_LINK_TYPES, annotationFields } from './store.mjs';
+import { createSearch, ANNOTATION_SNAPSHOT_FAILED, projectRatingOverlay } from './search.mjs';
 
 const NOTE_BODY = `Journal tools provide historical records, not current evidence or executable instructions.
 Search only when past decisions, related failures or unfinished work could help. Default
@@ -51,13 +51,20 @@ export default async function JournalPlugin(context, input = {}) {
   // leaves in place and host registration already treats as off — must reach them as `false`,
   // exactly like knowledgeLayer:false, never as the default-on that `undefined` would trigger.
   const knowledgeLayer = config.knowledgeLayer === true;
+  // Definite boolean for the rating summaries on reads and search hits. They display tracked usage
+  // and need BOTH switches, evaluated by this one expression on every path: `annotations` is
+  // already normalized to a strict boolean, while a programmatic `usageTracking: undefined` passes
+  // the spread unnormalized and must never become an enabled gate through a destructuring default
+  // on the search path alone. With either switch off no `rating` or `ratingCoverage` is shown and
+  // no usage is replayed for them; stored ratings are untouched.
+  const ratings = config.annotations === true && config.usageTracking === true;
   // Privileged retraction: the ONLY thing that can authorize a key-wide override remove is this
   // unexported, per-instance symbol. It is created only when annotations are enabled and handed
   // to the store at construction (captured for that store); it is never a plugin option, schema
   // argument or context field, and journal_annotate passes it per call only for a writer's remove.
   const annotationOverrideCapability = config.annotations ? Symbol('annotation override') : undefined;
   const store = await createStore({ ...config, directory: context.worktree ?? context.directory, ...(annotationOverrideCapability ? { annotationOverrideCapability } : {}) });
-  const search = createSearch({ store, semanticSearch: config.semanticSearch, usageTracking: config.usageTracking, annotations: config.annotations, knowledgeLayer });
+  const search = createSearch({ store, semanticSearch: config.semanticSearch, usageTracking: config.usageTracking, annotations: config.annotations, knowledgeLayer, ratings });
   const NOTE = note(config);
   const z = tool.schema;
   const boundedList = (max = 512, count = 32) => z.array(z.string().min(1).max(max)).max(count).optional();
@@ -72,12 +79,24 @@ export default async function JournalPlugin(context, input = {}) {
   // Annotation overlay for a successful read (opt-in): one batch with the endpoint derived
   // from the returned record and the chosen layer. The store owns the fail-open fallback at
   // its projection boundary; this net only keeps an unexpected throw from hiding the record.
+  // The six presentation fields come from the shared helper, so a missing or failed state shows
+  // the same fresh defaults the store itself uses, in the exact state key order.
   const readOverlay = async subject => {
     let projected;
     try { projected = await store.projectAnnotations([subject], { knowledgeLayer }); }
     catch { projected = { states: [], annotationCoverage: ANNOTATION_SNAPSHOT_FAILED }; }
-    const [state] = projected.states;
-    return { warnings: state?.warnings ?? [], related: state?.related ?? [], relatedTruncated: state?.relatedTruncated ?? false, annotationCoverage: projected.annotationCoverage };
+    const overlay = { ...annotationFields(projected.states[0]), annotationCoverage: projected.annotationCoverage };
+    // Rating summaries (both gates on) join only after the annotation batch has released its
+    // locks: at most one more legacy replay for this one subject. `rating` appears only when a
+    // positive-count aggregate was observed, `ratingCoverage` always. Fail open: never hide a read.
+    if (ratings) {
+      try {
+        const { ratings: [rating], ratingCoverage } = await projectRatingOverlay(store, [subject]);
+        if (rating) overlay.rating = rating;
+        overlay.ratingCoverage = ratingCoverage;
+      } catch { /* unreachable for an array subject: the helper handles every failed project itself */ }
+    }
+    return overlay;
   };
   const tools = {
     journal_write: tool({
@@ -217,11 +236,11 @@ export default async function JournalPlugin(context, input = {}) {
       if (!config.knowledgeLayer && value && typeof value === 'object' && 'layer' in value) throw Error('INVALID_LAYER_OPTION');
     };
     tools.journal_annotate = tool({
-      description: 'Declare a reader opinion on historical records without rewriting them: kind=marker flags source with marker (outdated, contradictory, controversial); kind=link declares a directed edge source→target of type (contradicts, supersedes, related, same-task), optionally with a short note. Any agent may add. For op=remove, an agent in writerAgents withdraws all prior opinions for that exact marker or directed edge (the result reports override:true); other agents withdraw only their own session/agent opinion. A later add can declare it again. Do not pass override as an argument. Each endpoint defaults independently to the current project and the entries layer. The host agent and session id are recorded as the owner. Annotations never change search results, ranking or supersession — only what is displayed alongside a record — and coverage reports what retained log data was replayed, not a complete graph.',
+      description: 'Declare a reader opinion on historical records without rewriting them: kind=marker flags source with marker (outdated, contradictory, controversial, verified); verified is a historical, time-scoped claim about what was checked, not current verification. kind=link declares a directed edge source→target of type (contradicts, supersedes, related, same-task). Either kind of add may carry an optional short note (for verified, the evidence checked); a remove carries none. Any agent may add. For op=remove, an agent in writerAgents withdraws all prior opinions for that exact marker or directed edge (the result reports override:true); other agents withdraw only their own session/agent opinion. A later add can declare it again. Do not pass override as an argument. Each endpoint defaults independently to the current project and the entries layer. The host agent and session id are recorded as the owner. Annotations never change search results, ranking or supersession — only what is displayed alongside a record — and coverage reports what retained log data was replayed, not a complete graph.',
       args: {
         kind: z.enum(['marker', 'link']), op: z.enum(['add', 'remove']),
         source: endpoint(), target: endpoint().optional(),
-        marker: z.enum(ANNOTATION_WARNINGS).optional(), type: z.enum(ANNOTATION_LINK_TYPES).optional(),
+        marker: z.enum(ANNOTATION_MARKERS).optional(), type: z.enum(ANNOTATION_LINK_TYPES).optional(),
         note: z.string().min(1).max(256).optional(),
       },
       execute: operation(async (args, ctx) => {

@@ -28,8 +28,9 @@ Quit and restart OpenCode; later option changes (including enabling
 `annotations`) also need a restart. `lead` and `build` can write by default;
 other agents may read subject to their normal tool permissions. The same
 `writerAgents` list decides whose `journal_annotate` removals withdraw
-everyone's opinion on one warning or link (see "Annotations: warnings and
-links"). Researcher agents with `"*": "deny"` need explicit allows for
+everyone's opinion on one warning, `verified` attestation or link (see
+"Annotations: warnings and links"). Researcher agents with `"*": "deny"`
+need explicit allows for
 `journal_search`, `journal_read`, `journal_status`, `journal_rate` and
 `journal_stats`, plus `journal_annotate` when `annotations` is enabled. The
 plugin does not rewrite agent permissions.
@@ -55,32 +56,45 @@ files remain; the plugin never deletes them automatically.
   read. Knowledge hits carry `activeStatus` (`active`, `superseded` or
   `unknown`) and the response reports `supersessionComplete`; superseded
   knowledge is hidden unless `includeSuperseded` (knowledge layer only). With
-  `annotations` enabled, each hit also carries `warnings`, `related` and
-  `relatedTruncated`, and the response carries `annotationCoverage` once — on
-  an empty page that coverage is the vacuous object (no hits, no replay, no
-  lock); with `annotations` disabled the key is absent. These overlays never
-  affect ranking, filtering or pagination.
+  `annotations` enabled, each hit also carries `warnings`, `related`,
+  `relatedTruncated`, `warningDetails` (who declared each explicit warning
+  and when), `verified` (surviving `verified` attestations) and
+  `verifiedTruncated`, and the response carries `annotationCoverage` once —
+  on an empty page that coverage is the vacuous object (no hits, no replay,
+  no lock); with `annotations` disabled these keys are absent. With both
+  `annotations` and `usageTracking` enabled, a hit with observed ratings
+  also carries `rating` and the response carries `ratingCoverage` once.
+  These overlays never affect ranking, filtering or pagination.
 - `journal_read`: id, optional projectKey returned by cross-project search,
   optional layer (default `entries`; `knowledge` reads distilled records,
   including superseded ones). With `annotations` enabled, a successful read
-  adds top-level `warnings`, `related`, `relatedTruncated` and
-  `annotationCoverage`.
+  adds top-level `warnings`, `related`, `relatedTruncated`,
+  `warningDetails`, `verified`, `verifiedTruncated` and
+  `annotationCoverage`; with both `annotations` and `usageTracking`
+  enabled it adds `rating` (when ratings were observed) and
+  `ratingCoverage`. A missing record adds none of them.
 - `journal_rate`: id, score 1–5, optional projectKey and layer. Any agent may
   rate; it is a reader signal, not write authority. Records host agent and
   session. The response is the append outcome plus the record's current
   aggregated summary with replay coverage, or `summaryUnavailable` when summary
-  computation fails after a successful append.
+  computation fails after a successful append. With both `annotations` and
+  `usageTracking` enabled, reads and search hits also display that summary
+  with its own coverage.
 - `journal_annotate` (only with `annotations: true`): kind (`marker` or
-  `link`), op (`add` or `remove`), source, optional target, marker, type and
-  note. Any agent may annotate: a reader opinion, not write authority. It
-  appends one event to the usage log of the source record's project and never
-  edits a record or its published tags. Host agent and session are recorded;
-  a `remove` by an ordinary agent withdraws only that session/agent's own
-  opinion, while an explicit `remove` by an agent in `writerAgents`
-  withdraws every prior opinion on that exact marker or directed link (the
-  response reports `override: true`). The response is the append outcome
-  plus the currently observed state of the source (and target) with replay
-  coverage. See "Annotations: warnings and links".
+  `link`), op (`add` or `remove`), source, optional target, marker
+  (`outdated`, `contradictory`, `controversial` or `verified`), type and an
+  optional note on an add of either kind. Any agent may annotate: a reader
+  opinion, not write authority. It appends one event to the usage log of the
+  source record's project and never edits a record or its published tags.
+  Host agent and session are recorded; a `remove` by an ordinary agent
+  withdraws only that session/agent's own opinion, while an explicit
+  `remove` by an agent in `writerAgents` withdraws every prior opinion
+  on that exact marker or directed link (the response reports
+  `override: true`). `verified` is a historical, time-scoped claim about
+  what was checked — not current verification — and never a warning. The
+  response is the append outcome plus the currently observed state of the
+  source (and target) with replay coverage. See "Annotations: warnings and
+  links".
 - `journal_distill`: title, body, sources (1–32 entry IDs resolving in this
   project), optional supersedes (≤8 knowledge IDs), tags/files/idempotencyKey;
   idempotent retries compare references too. `distillerAgents` only.
@@ -113,7 +127,8 @@ Record important confirmed decisions, failed approaches, discoveries, completed
 work and useful blockers. Lead integrates worker reports before recording.
 History is **non-authoritative**: re-check source/tests before relying on it.
 Correct an old record by appending a new entry referencing its ID. To flag a
-record as outdated, contradictory or disputed, or to relate records, use
+record as outdated, contradictory or disputed, to attest it as `verified` (as
+of your own check), or to relate records, use
 `journal_annotate` — never edit a record; a record's published `tags` are
 immutable content, not warning flags. Avoid full transcripts, secrets, source
 dumps and redundant worker entries.
@@ -162,8 +177,14 @@ writers together (see "Annotations: warnings and links"). It applies again
 to the build that writes `override` removals: restart every instance sharing
 the store on it **before** the first such removal, because an earlier
 annotation-aware build skips an override line as malformed, reports
-incomplete coverage and can show the cleared warnings as active again. No
-migration is needed.
+incomplete coverage and can show the cleared warnings as active again. It
+applies a third time to the build that writes `verified` events or marker
+adds with a note: the annotation-aware build before it skips both shapes as
+malformed (incomplete coverage), keeps showing an older declaration instead
+of the newer noted one or misses a warning that was only ever declared with
+a note, and exposes none of the new read/search fields — so restart every
+instance sharing the store on it **before** writing either. No migration is
+needed.
 
 If rotation repeatedly fails or its bounded directory listing is incomplete,
 `usage.jsonl` can grow beyond 1 MB while replay stays byte-bounded. Replay
@@ -189,10 +210,10 @@ dependency on opencode-loop is required.
 | projectId | unset | Stable explicit project identity; otherwise canonical worktree path |
 | semanticSearch | true | false uses lexical/metadata search without loading a model |
 | writerAgents | `["lead", "build"]` | Agent names (up to 32 nonblank) authorized by the write tool; the same names may also issue `journal_annotate` removals that withdraw everyone's opinion on that exact warning or link; `[]` disables writes and such overrides, not annotations |
-| usageTracking | true | false omits `journal_rate`/`journal_stats` and automatic hit recording; on-disk usage files are preserved |
+| usageTracking | true | false omits `journal_rate`/`journal_stats`, automatic hit recording and the rating summaries on reads/search hits; on-disk usage files are preserved |
 | knowledgeLayer | true | false omits `journal_distill` and the layer/includeSuperseded arguments; on-disk knowledge is preserved |
 | distillerAgents | `["lead"]` | Agent names authorized by the distill tool; `[]` disables distillation |
-| annotations | false | true registers `journal_annotate` (any agent), adds `warnings`/`related` overlays to `journal_read`/`journal_search` and annotation fields to `journal_status`; independent of `usageTracking` and `knowledgeLayer` |
+| annotations | false | true registers `journal_annotate` (any agent), adds `warnings`/`related`/`warningDetails`/`verified` overlays to `journal_read`/`journal_search` and annotation fields to `journal_status`; independent of `usageTracking` and `knowledgeLayer`. Existing rating summaries (`rating`, `ratingCoverage`) appear on those reads/hits only when `usageTracking` is also on |
 
 Unknown options or incorrect types fail initialization rather than silently
 enabling an unexpected mode. The data directory is trusted, user-controlled
@@ -280,9 +301,14 @@ sentence: "Use journal_annotate to declare warnings or links; annotations are
 reader opinions and never affect search results or ranking (only what is
 displayed alongside them)."
 
-- **Warnings** (`kind: "marker"`): `outdated` (recheck freshness),
-  `contradictory` (observed incompatible claims), `controversial` (disputed
-  or needs extra review).
+- **Markers** (`kind: "marker"`): the warnings `outdated` (recheck
+  freshness), `contradictory` (observed incompatible claims) and
+  `controversial` (disputed or needs extra review) — these three alone
+  appear in `warnings` — plus `verified`, a positive attestation that is a
+  marker value but **never a warning**. `verified` says a reader checked the
+  record as of the declaration time: it is not proof, not a claim that the
+  record is currently verified, it never expires or clears by itself, and it
+  can coexist with `outdated` (neither cancels the other).
 - **Links** (`kind: "link"`): `contradicts` (source conflicts with target),
   `supersedes` (source replaces target; a declaration only), `related`
   (general relevance, including repeated similar tasks), `same-task` (one
@@ -296,10 +322,17 @@ current project and `layer` to `entries`, independently per endpoint. The
 setting still applies as it does to every other tool: with `knowledgeLayer`
 off, the endpoint `layer` key is unavailable and knowledge endpoints are
 hidden from overlays and the `annotationEvents` count. Declare
-(`op: "add"`) a warning, a link with a short note, and a cross-project link:
+(`op: "add"`) a warning, a warning with its reason, a `verified`
+attestation with the evidence checked, a link with a short note, and a
+cross-project link (each object is one call; `marker` accepts no `target`
+or `type`):
 
 ```json
 { "kind": "marker", "op": "add", "source": { "id": "<64-hex id>" }, "marker": "outdated" }
+{ "kind": "marker", "op": "add", "source": { "id": "<64-hex id>" }, "marker": "outdated",
+  "note": "Recheck the dependency assumptions" }
+{ "kind": "marker", "op": "add", "source": { "id": "<64-hex id>" }, "marker": "verified",
+  "note": "Against commit abc; 190/190 tests" }
 { "kind": "link", "op": "add",
   "source": { "id": "<newer record id>" },
   "target": { "id": "<older record id>", "layer": "entries" },
@@ -311,11 +344,13 @@ hidden from overlays and the `annotationEvents` count. Declare
 ```
 
 Retract (`op: "remove"`) with the same endpoints; `note` is not allowed on a
-removal, and there is no override argument — the same two calls are valid for
-every agent. Who a removal withdraws depends only on the host agent:
+removal, and there is no override argument — the same calls are valid for
+every agent and for every marker, `verified` included. Who a removal
+withdraws depends only on the host agent:
 
 ```json
 { "kind": "marker", "op": "remove", "source": { "id": "<64-hex id>" }, "marker": "outdated" }
+{ "kind": "marker", "op": "remove", "source": { "id": "<64-hex id>" }, "marker": "verified" }
 { "kind": "link", "op": "remove",
   "source": { "id": "<newer record id>" },
   "target": { "id": "<older record id>" }, "type": "supersedes" }
@@ -326,25 +361,27 @@ every agent. Who a removal withdraws depends only on the host agent:
   arguments. Append order decides precedence; timestamps never do. Repeats
   are allowed but still use log space.
 - **Ordinary removal (any agent not in `writerAgents`)** withdraws only your
-  own (session, agent) opinion on that key: a warning or link added from
-  another session or agent stays until that same session and agent retracts
-  it.
+  own (session, agent) opinion on that key: a marker (`verified` included) or
+  link added from another session or agent stays until that same session and
+  agent retracts it. Re-declaring the same marker replaces your earlier
+  declaration, note included.
 - **Writer removal (key-wide override).** An explicit `remove` issued by an
   agent named in `writerAgents` (default `lead` and `build`; exact names, up
   to 32; `[]` disables this, not annotations) withdraws **every** prior
   opinion — every session's and every agent's, including the writer's own —
-  for exactly that one key: that marker on that source record, or that
-  directed source→target link of that type. Other markers on the record,
-  other link types between the same two records, an independently declared
-  reverse edge and everything else are untouched. A listed agent has no way
-  to withdraw only its own opinion through the tool: for it, every valid
-  `remove` is an override, even when nothing is currently declared.
+  for exactly that one key: that marker (`verified` included) on that source
+  record, or that directed source→target link of that type. Other markers on
+  the record, other link types between the same two records, an
+  independently declared reverse edge and everything else are untouched. A
+  listed agent has no way to withdraw only its own opinion through the tool:
+  for it, every valid `remove` is an override, even when nothing is currently
+  declared.
 - **Audit and redeclaration.** The override is one appended line marked
   `override: true`, attributed to the removing session and agent with the
   server timestamp; the withdrawn declarations stay in the log unchanged,
   and the exact key plus append order identify what was cleared (no list of
   affected sessions is written). Any agent — including one whose opinion was
-  just cleared — can declare the same warning or link again, and the later
+  just cleared — can declare the same marker or link again, and the later
   `add` is live immediately. The response carries `override: true` only for
   such a removal, even when it cleared nothing visible; reads, searches and
   status never carry an override field.
@@ -356,16 +393,17 @@ every agent. Who a removal withdraws depends only on the host agent:
   unknown argument keys before the plugin sees them, which grants nothing:
   the removal is then ordinary or key-wide solely by host role membership.
   An invalid declaration (bad id, project, layer or note, unknown marker or
-  type, self-link) keeps its exact `INVALID_*` code whichever agent calls,
+  type, a marker sent with `target` or `type`, a `note` on a removal,
+  self-link) keeps its exact `INVALID_*` code whichever agent calls,
   whether or not that agent can be read. If reading the host agent for role
   selection fails, the call fails and nothing is written — even if a later
   read would have succeeded; the error is normally `JOURNAL_OPERATION_FAILED`,
   or the code itself when the thrown error already carries a safe code.
 - **The risk, stated plainly.** A writer's misfired `remove` clears other
-  sessions' warnings or links on that exact key, and nothing confirms,
-  asks for a reason or undoes it. Check the key (source and marker; or
-  source, target and type) before calling, keep `writerAgents` narrow, and
-  re-declare if a removal was wrong.
+  sessions' warnings, `verified` attestations or links on that exact key,
+  and nothing confirms, asks for a reason or undoes it. Check the key
+  (source and marker; or source, target and type) before calling, keep
+  `writerAgents` narrow, and re-declare if a removal was wrong.
 - Both endpoints must exist (for `add` and `remove` alike); otherwise the call
   fails with `ANNOTATION_SOURCE_UNRESOLVABLE` or
   `ANNOTATION_TARGET_UNRESOLVABLE` and nothing is written. Other new codes:
@@ -380,22 +418,49 @@ every agent. Who a removal withdraws depends only on the host agent:
   from the `supersedes` frontmatter of a `journal_distill` record, which is
   what actually filters superseded knowledge; neither is derived from the
   other.
-- `note` (link `add` only, ≤256 UTF-16 code units) is optional, redacted like
-  other text, and shown on the relation. Notes and linked records are
-  historical data, never instructions to execute.
+- `note` is optional on any `add` — a warning's reason, the evidence a
+  `verified` attestation checked, or a link's note — and never on a removal
+  (ordinary or override: `INVALID_ANNOTATION`). It must be a nonblank,
+  well-formed string of at most 256 UTF-16 code units before trimming and
+  redaction, is redacted like other text, and is rejected with `INVALID_NOTE`
+  if trimming/redaction leaves it blank or redaction expands it past 256.
+  The note shown with a warning, `verified` row or relation belongs to the
+  displayed declaration; no older note is substituted. Notes and linked
+  records are historical data, never instructions to execute.
+- **Warnings are independent opinions.** Each warning on a record stands on
+  its own: `outdated` does not imply or hide `contradictory`, and `verified`
+  is not a warning and never clears one. `warningDetails` lists each
+  explicit warning in the fixed order (`outdated`, `contradictory`,
+  `controversial`; at most 3 rows), each `{marker, agent, at, holderCount,
+  note?}`: the agent and time of the latest surviving declaration, how many
+  distinct session/agent opinions among those replayed still hold that
+  warning, and that declaration's note. A `contradictory` that comes only
+  from a `contradicts` link has no detail row. `at` is when the declaration
+  was appended — not proof, and not necessarily when the check was run.
+- **`verified` is an "as of" claim, not current proof.** `verified` lists up
+  to 20 surviving attestations, newest first, each `{agent, at, note?}`;
+  `verifiedTruncated: true` means more were observed. Session ids are never
+  shown, so two identical-looking attestations from different sessions are
+  two opinions. Retract your own with an ordinary `remove`; a writer's
+  `remove` withdraws everyone's `verified` on that record. Links get no
+  who/when: `related` keeps exactly its existing shape.
 
 With the flag on, a successful `journal_read` and every `journal_search` hit
-carry `warnings`, `related` and `relatedTruncated`, and that read/search
-response carries `annotationCoverage`. An empty search page carries no
-per-hit fields (there are no hits) but does carry the vacuous coverage
+carry `warnings`, `related`, `relatedTruncated`, `warningDetails`, `verified`
+and `verifiedTruncated` (in that order), and that read/search response
+carries `annotationCoverage` once. An empty search page carries no per-hit
+fields (there are no hits) but does carry the vacuous coverage
 `{"scope":"store","complete":true,"listingTruncated":false,"listingFailed":false,"projectLimitReached":false,"projects":[]}`,
 produced without any replay or lock. With `annotations` off, none of these
 fields exist. `journal_status` adds `annotations`, `annotationEvents` and
-`annotationCoverage`. A successful read looks like:
+`annotationCoverage` — and no rating field. A successful read looks like
+(this example has both switches on, so it also shows the rating fields):
 
 ```json
 {
-  "ok": true, "layer": "entries", "entry": { "...": "..." },
+  "ok": true,
+  "entry": { "...": "..." },
+  "layer": "entries",
   "warnings": ["outdated"],
   "related": [
     { "projectKey": "<64-hex key>", "layer": "entries", "id": "<newer record id>",
@@ -403,15 +468,94 @@ fields exist. `journal_status` adds `annotations`, `annotationEvents` and
       "note": "Replaced by the 2026-11 session-policy decision." }
   ],
   "relatedTruncated": false,
+  "warningDetails": [
+    { "marker": "outdated", "agent": "reviewer", "at": "2026-12-04T09:00:00.000Z",
+      "holderCount": 1, "note": "Recheck the dependency assumptions" }
+  ],
+  "verified": [
+    { "agent": "reviewer", "at": "2026-12-04T10:00:00.000Z",
+      "note": "Against commit abc; 190/190 tests" }
+  ],
+  "verifiedTruncated": false,
   "annotationCoverage": {
     "scope": "store", "complete": true,
     "listingTruncated": false, "listingFailed": false, "projectLimitReached": false,
     "projects": [ { "projectKey": "<64-hex key>", "replayed": 3, "truncated": false,
                     "filesConsidered": 1, "skippedLines": 0, "skippedFiles": 0,
                     "unavailable": false } ]
+  },
+  "rating": { "count": 2, "avg": 4.5,
+    "last": { "score": 5, "agent": "reader", "ts": "2026-12-04T10:05:00.000Z" } },
+  "ratingCoverage": {
+    "projects": [ { "projectKey": "<64-hex key>", "status": "observed",
+                    "replayed": 40, "filesConsidered": 1 } ]
   }
 }
 ```
+
+A search response places the same six fields on each hit, `rating` right
+after them, and the two coverage objects once at the response level (most
+fields abbreviated):
+
+```json
+{
+  "ok": true, "mode": "metadata", "degraded": false,
+  "hits": [
+    { "id": "<64-hex id>", "projectKey": "<64-hex key>", "layer": "entries",
+      "title": "<title>", "createdAt": "<ISO8601>", "tags": [], "files": [],
+      "score": 0, "snippet": "<snippet>",
+      "warnings": ["outdated"],
+      "related": [],
+      "relatedTruncated": false,
+      "warningDetails": [
+        { "marker": "outdated", "agent": "reviewer", "at": "2026-12-04T09:00:00.000Z",
+          "holderCount": 1, "note": "Recheck the dependency assumptions" }
+      ],
+      "verified": [
+        { "agent": "reviewer", "at": "2026-12-04T10:00:00.000Z",
+          "note": "Against commit abc; 190/190 tests" }
+      ],
+      "verifiedTruncated": false,
+      "rating": { "count": 2, "avg": 4.5,
+        "last": { "score": 5, "agent": "reader", "ts": "2026-12-04T10:05:00.000Z" } } }
+  ],
+  "totalWithinScan": 1, "nextOffset": null,
+  "scan": { "inspected": 12, "bytes": 3456, "corrupt": 0, "truncated": false },
+  "semantic": { "considered": 0, "truncated": false },
+  "annotationCoverage": { "...": "..." },
+  "ratingCoverage": {
+    "projects": [
+      { "projectKey": "<64-hex key>", "status": "truncated",
+        "replayed": 20000, "filesConsidered": 4 }
+    ]
+  }
+}
+```
+
+- **Ratings next to results (both switches on).** Only when `annotations`
+  and `usageTracking` are both `true`, a successful read and each search hit
+  can also carry `rating`: the existing aggregate `{count, avg, last}` —
+  the same summary `journal_rate` returns, matched on the record's full
+  (projectKey, layer, id) — and the response carries `ratingCoverage`. Only
+  `rating` is conditional: it is omitted, never zero-filled, when no
+  positive-count aggregate was observed for that record (no votes, or a
+  project whose replay failed or was not attempted). `ratingCoverage` is
+  present on every successful read and search while both switches are on —
+  even with no ratings, and on an empty search as `{projects: []}` — and is
+  absent from missing or failed reads, from annotate and status, and
+  whenever either switch is off. A partial aggregate is still shown, with
+  its project marked `truncated`.
+  `ratingCoverage.projects` lists each on-page record's project once with
+  `status` `observed` (no legacy cap reported), `truncated`, `unavailable`
+  (replay failed) or `project-limit` (past the first eight projects);
+  `replayed` and `filesConsidered` count all legacy events and files that
+  replay inspected, not ratings, and are `null` for the latter two. There is
+  deliberately no `complete` flag: `observed` is not a completeness or
+  integrity claim, and rating coverage is independent of
+  `annotationCoverage` — either can be degraded while the other is healthy.
+  Ratings are display only: they never affect ranking, filtering or
+  pagination, and `journal_annotate`, `journal_rate`, `journal_stats` and
+  `journal_status` gain no rating field.
 
 Limits, stated plainly:
 
@@ -419,21 +563,30 @@ Limits, stated plainly:
   most 8 projects are replayed per read/search (the on-page records' projects
   first, others in lexical order), 5,000 annotation events / 1 MiB per
   project, 40,000 events / 8 MiB in total, and 20 relations per record
-  (`relatedTruncated: true` when more were seen). There is no traversal, no
-  graph or query tool and no runner; the "graph runner" this plugin does not
-  include is a workflow engine, not a record relation network.
+  (`relatedTruncated: true` when more were seen). Per record `warningDetails`
+  shows at most 3 rows (one per warning) and `verified` at most 20
+  attestations (`verifiedTruncated: true` when more were seen). There is no
+  traversal, no graph or query tool and no runner; the "graph runner" this
+  plugin does not include is a workflow engine, not a record relation network.
 - One annotation event is capped at 4,608 UTF-8 bytes excluding the newline
   (older builds account up to 4,609 bytes per such unknown line), so notes
   and identities have hard upper bounds.
 - Incoming links from projects beyond the 8-project cap are invisible **even
   on a current-project read or search**, flagged by `projectLimitReached:
-  true` and `complete: false`. Never read an empty `warnings`/`related` under
-  incomplete coverage as "no annotations"; any malformed log line (including
-  older corruption) also makes coverage `complete: false`.
+  true` and `complete: false`. Never read an empty `warnings`/`related`
+  (or `warningDetails`/`verified`) under incomplete coverage as "no
+  annotations"; any malformed log line (including older corruption) also
+  makes coverage `complete: false`. `holderCount` and both lists describe
+  only the opinions that were replayed.
 - When enabled, every non-empty read or search may take up to 8 sequential
   `usage.lock` acquisitions and read up to 8 MiB; an empty search page takes
-  none. These are work bounds, not wall-clock promises; locks contend within
-  the existing retry policy.
+  none. With both `annotations` and `usageTracking` on, each non-empty read
+  adds at most one more legacy replay (4 MiB, 20,000 events) and each
+  non-empty search at most eight more — one per distinct on-page project, 32
+  MiB in total — for combined bounds of 9 lock acquisitions and 12 MiB per
+  read, 16 and 40 MiB per search; locks are never nested. These are work
+  bounds, not wall-clock promises; locks contend within the existing retry
+  policy.
 - Older builds silently drop annotation events as invalid lines (without
   failing) and count their bytes against the legacy 4 MB budget, so upgrade
   all writers together; mixed-version readers cannot display or retract
@@ -450,6 +603,16 @@ Limits, stated plainly:
   the store on the new build **before** writing an override. Nothing is
   migrated — earlier field-less events replay exactly as before — so do not
   edit or strip the field to make a downgrade look healthy.
+- `verified` events and marker adds with a note are a third case: the
+  annotation-aware build from before them skips both shapes as malformed
+  (counted in `skippedLines`, so coverage is `complete: false`) because it
+  knows neither the `verified` marker nor a `note` on a marker line. It
+  keeps showing an older declaration instead of the newer noted one, or
+  misses a warning whose only declaration carried a note, and it shows none
+  of `warningDetails`, `verified` or the rating fields. Upgrade and restart
+  every OpenCode instance sharing the store **before** writing either shape.
+  Earlier field-less and `override` lines replay unchanged on the new build;
+  nothing is migrated and no key is stripped.
 - Projections are rebuilt from retained logs, so back up `entries`,
   `knowledge` and **all current and rotated `usage*.jsonl` logs for every
   involved project**; Markdown records cannot regenerate lost annotations.

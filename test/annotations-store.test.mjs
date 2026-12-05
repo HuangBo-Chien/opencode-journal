@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import lockfile from 'proper-lockfile';
-import { createStore, ANNOTATION_WARNINGS, ANNOTATION_LINK_TYPES } from '../src/store.mjs';
+import { createStore, ANNOTATION_WARNINGS, ANNOTATION_MARKERS, ANNOTATION_LINK_TYPES, annotationFields } from '../src/store.mjs';
 
 // Annotation storage, validation, replay, projection and lock/rotation coverage (plan steps 1–4).
 // Fixtures are temporary stores on a hard-link capable filesystem; records are published through
@@ -41,7 +41,8 @@ const seeded = async (store, name = 'usage.jsonl') => (await rawUsage(store, nam
 const noUsage = async store => assert.equal(await rawUsage(store).catch(e => e.code), 'ENOENT');
 const endpoint = (record, layer = 'entries', projectKey = record.projectKey) => ({ projectKey, layer, id: record.id });
 // `override` — the privileged key-wide remove — is serialized last, after ts: the documented wire order.
-const markerLine = (op, source, marker, { sid = 's1', agent = 'lead', ts = TS, override } = {}) => JSON.stringify({ t: 'marker', op, source, marker, sid, agent, ts, ...(override === undefined ? {} : { override }) });
+// A marker line carries an optional note on an add only, right after the declaration's own keys and before the stamps.
+const markerLine = (op, source, marker, { sid = 's1', agent = 'lead', ts = TS, note, override } = {}) => JSON.stringify({ t: 'marker', op, source, marker, ...(note === undefined ? {} : { note }), sid, agent, ts, ...(override === undefined ? {} : { override }) });
 const linkLine = (op, source, target, type, { note, sid = 's1', agent = 'lead', ts = TS, override } = {}) => JSON.stringify({ t: 'link', op, source, target, type, ...(note === undefined ? {} : { note }), sid, agent, ts, ...(override === undefined ? {} : { override }) });
 const hitLine = (extra = {}) => JSON.stringify({ t: 'hit', id: ID_A, layer: 'entries', q: true, sid: 's1', ts: TS, ...extra });
 const rateLine = (extra = {}) => JSON.stringify({ t: 'rate', id: ID_A, layer: 'entries', score: 5, agent: 'lead', sid: 's1', ts: TS, ...extra });
@@ -62,6 +63,14 @@ const UNAVAILABLE = key => ({ projectKey: key, replayed: 0, truncated: true, fil
 const SNAPSHOT_FAILED = { scope: 'store', complete: false, listingTruncated: false, listingFailed: true, projectLimitReached: false, projects: [] };
 const row = (key, replayed, extra = {}) => ({ projectKey: key, replayed, truncated: false, filesConsidered: 1, skippedLines: 0, skippedFiles: 0, unavailable: false, ...extra });
 const storeCoverage = (projects, flags = {}) => ({ scope: 'store', complete: true, listingTruncated: false, listingFailed: false, projectLimitReached: false, projects, ...flags });
+// Presentation contract (revision 2): every annotation state carries six fields, in this order after projectKey, layer, id.
+// Spelled out here as literals — never a default imported from the module under test — so a dropped field or a changed
+// default fails these assertions.
+const PRESENTATION_KEYS = ['warnings', 'related', 'relatedTruncated', 'warningDetails', 'verified', 'verifiedTruncated'];
+const STATE_KEYS = ['projectKey', 'layer', 'id', ...PRESENTATION_KEYS];
+// An expected state: the six presentation fields with their empty defaults, overridden deliberately. A site that names an
+// explicit warning must also spell out its detail row: an explicit warning always has one, and an edge-derived one never does.
+const presented = (subject, fields = {}) => ({ ...subject, warnings: [], related: [], relatedTruncated: false, warningDetails: [], verified: [], verifiedTruncated: false, ...fields });
 // Directory symlinks use junctions on Windows (no privilege needed); file symlinks need privilege
 // there, so a platform that refuses one skips that assertion explicitly instead of passing it.
 async function symlinkOrSkip(t, target, path, type, what) {
@@ -74,10 +83,33 @@ async function symlinkOrSkip(t, target, path, type, what) {
 
 // ---- Step 1: validation and append ----
 
-test('vocabulary exports are frozen in the contract order', () => {
-  assert.deepEqual(ANNOTATION_WARNINGS, ['outdated', 'contradictory', 'controversial']);
+test('vocabulary exports are frozen in the contract order; markers are the warnings plus verified', () => {
+  assert.deepEqual(ANNOTATION_WARNINGS, ['outdated', 'contradictory', 'controversial']); // the warning list stays frozen, unchanged
   assert.deepEqual(ANNOTATION_LINK_TYPES, ['contradicts', 'supersedes', 'related', 'same-task']);
   assert.ok(Object.isFrozen(ANNOTATION_WARNINGS) && Object.isFrozen(ANNOTATION_LINK_TYPES));
+  // Markers are everything a reader may declare on one record: the warnings, in their order, then `verified` — a marker value
+  // and never a warning (the warnings alone derive the `warnings` projection).
+  assert.deepEqual(ANNOTATION_MARKERS, [...ANNOTATION_WARNINGS, 'verified']);
+  assert.deepEqual(ANNOTATION_MARKERS, ['outdated', 'contradictory', 'controversial', 'verified']);
+  assert.ok(Object.isFrozen(ANNOTATION_MARKERS));
+  assert.equal(ANNOTATION_WARNINGS.includes('verified'), false);
+});
+
+test('annotationFields is a pure presenter: the six keys in contract order, fresh empty defaults per call, present arrays passed through', () => {
+  assert.deepEqual(Object.keys(annotationFields()), PRESENTATION_KEYS);
+  const empty = { warnings: [], related: [], relatedTruncated: false, warningDetails: [], verified: [], verifiedTruncated: false };
+  assert.deepEqual(annotationFields(undefined), empty);
+  const first = annotationFields({}), second = annotationFields({});
+  for (const key of ['warnings', 'related', 'warningDetails', 'verified']) assert.notEqual(first[key], second[key], key); // no array is shared between two states
+  const state = { warnings: ['outdated'], related: [{ id: ID_B }], relatedTruncated: true, warningDetails: [{ marker: 'outdated' }], verified: [{ agent: 'lead' }], verifiedTruncated: true };
+  const before = JSON.stringify(state);
+  const fields = annotationFields(state);
+  assert.deepEqual(Object.keys(fields), PRESENTATION_KEYS);
+  assert.equal(fields.warnings, state.warnings); // present values pass by reference: nothing is copied or rewritten
+  assert.equal(fields.verified, state.verified);
+  assert.equal(JSON.stringify(state), before); // pure: the input is never mutated
+  // A state missing some fields (a partial or failed projection) defaults only those.
+  assert.deepEqual(annotationFields({ warnings: ['controversial'], relatedTruncated: true }), { ...empty, warnings: ['controversial'], relatedTruncated: true });
 });
 
 test('annotate appends exactly one marker event to the source home with host attribution; records stay byte-identical', async t => {
@@ -88,10 +120,12 @@ test('annotate appends exactly one marker event to the source home with host att
   assert.deepEqual(Object.keys(result), ['recorded', 'source', 'states', 'annotationCoverage']); // no target for a marker, no ok (the wrapper adds it)
   assert.equal(result.recorded, true);
   assert.deepEqual(result.source, endpoint(a));
-  assert.deepEqual(result.states, [{ ...endpoint(a), warnings: ['outdated'], related: [], relatedTruncated: false }]);
-  assert.deepEqual(result.annotationCoverage, storeCoverage([row(store.projectKey, 1)]));
-  assert.equal(result.annotationCoverage.complete, true);
   const [line] = await seeded(store);
+  const detail = { marker: 'outdated', agent: 'lead', at: line.ts, holderCount: 1 }; // who/when of the one explicit warning: no note key when none was given
+  assert.deepEqual(result.states, [presented(endpoint(a), { warnings: ['outdated'], warningDetails: [detail] })]);
+  assert.deepEqual(Object.keys(result.states[0]), STATE_KEYS); // identity, then the six presentation fields
+  assert.deepEqual(Object.keys(result.states[0].warningDetails[0]), ['marker', 'agent', 'at', 'holderCount']);
+  assert.deepEqual(result.annotationCoverage, storeCoverage([row(store.projectKey, 1)]));
   assert.deepEqual(Object.keys(line), ['t', 'op', 'source', 'marker', 'sid', 'agent', 'ts']); // the documented on-disk key order
   assert.deepEqual(Object.keys(line.source), ['projectKey', 'layer', 'id']);
   assert.deepEqual([line.t, line.op, line.source, line.marker, line.sid, line.agent], ['marker', 'add', endpoint(a), 'outdated', 's1', 'lead']);
@@ -155,10 +189,7 @@ test('a same-home cross-layer link is removed end to end: both endpoints resolve
   const removed = await store.annotate({ kind: 'link', op: 'remove', source: { id: a.id }, target, type: 'same-task' }, context);
   assert.deepEqual(Object.keys(removed), ['recorded', 'source', 'target', 'states', 'annotationCoverage']);
   assert.deepEqual([removed.recorded, removed.source, removed.target], [true, endpoint(a), endpoint(k, 'knowledge')]);
-  assert.deepEqual(removed.states, [
-    { ...endpoint(a), warnings: [], related: [], relatedTruncated: false },
-    { ...endpoint(k, 'knowledge'), warnings: [], related: [], relatedTruncated: false },
-  ]);
+  assert.deepEqual(removed.states, [presented(endpoint(a)), presented(endpoint(k, 'knowledge'))]); // six presentation fields each
   assert.deepEqual(removed.annotationCoverage, storeCoverage([row(store.projectKey, 2)]));
   const lines = await seeded(store);
   assert.deepEqual(lines.map(line => [line.t, line.op, line.type, line.source, line.target, line.note ?? null]), [
@@ -202,6 +233,35 @@ test('notes are persisted trimmed and redacted; an expanding redaction beyond th
   assert.equal((await seeded(store)).length, 2); // nothing appended by the rejected note
 });
 
+test('a marker add may carry a note through the same bounded path: persisted trimmed and redacted before the stamps and shown on its warningDetails row; a verified note is the evidence; an expanding redaction is INVALID_NOTE', async t => {
+  const { store, other } = await fixture(t);
+  const a = (await store.write({ title: 'a', body: 'a' }, context)).entry;
+  const q = (await other.write({ title: 'q', body: 'q' }, context)).entry;
+  const before = await snapshot(store);
+  const noted = await store.annotate(marker(a.id, 'outdated', { note: '  Recheck the dependency assumptions; password: hunter2  ' }), context);
+  const [line] = await seeded(store);
+  assert.deepEqual(Object.keys(line), ['t', 'op', 'source', 'marker', 'note', 'sid', 'agent', 'ts']); // t, op, source, marker, [note,] sid, agent, ts
+  assert.equal(line.note, 'Recheck the dependency assumptions; password=[REDACTED]'); // trimmed, then redacted
+  const detail = { marker: 'outdated', agent: 'lead', at: line.ts, holderCount: 1, note: 'Recheck the dependency assumptions; password=[REDACTED]' };
+  assert.deepEqual(noted.states, [presented(endpoint(a), { warnings: ['outdated'], warningDetails: [detail] })]);
+  assert.deepEqual(Object.keys(noted.states[0].warningDetails[0]), ['marker', 'agent', 'at', 'holderCount', 'note']); // the note is the row's last key
+  // verified: the note names the evidence checked. It is an attestation, so no warning and no warningDetails row appears.
+  const verified = await store.annotate(marker(a.id, 'verified', { note: '  Against commit abc; 190/190 tests  ' }), { sessionID: 's2', agent: null });
+  const second = (await seeded(store))[1];
+  assert.deepEqual([second.marker, second.note, second.sid, second.agent], ['verified', 'Against commit abc; 190/190 tests', 's2', null]);
+  assert.deepEqual(verified.states[0].verified, [{ agent: null, at: second.ts, note: 'Against commit abc; 190/190 tests' }]); // {agent, at, note}: the agent may be null
+  assert.deepEqual(verified.states[0].warnings, ['outdated']);
+  assert.deepEqual(verified.states[0].warningDetails, [detail]);
+  // The same expanding redaction the link path refuses is refused for a marker, whichever the marker: nothing is appended.
+  const expanding = 'Bearer x '.repeat(28).trim();
+  for (const name of ['outdated', 'contradictory', 'controversial', 'verified']) {
+    await assert.rejects(store.annotate(marker(a.id, name, { note: expanding }), context), /^Error: INVALID_NOTE$/);
+  }
+  assert.equal((await seeded(store)).length, 2);
+  assert.deepEqual(await snapshot(store), before); // records stay byte-identical
+  await noUsage(other);
+});
+
 test('invalid declarations fail with exact codes and leave the log bytes untouched', async t => {
   const { store } = await fixture(t);
   const a = (await store.write({ title: 'a', body: 'a' }, context)).entry;
@@ -213,7 +273,19 @@ test('invalid declarations fail with exact codes and leave the log bytes untouch
     [{ ...base, projectKey: store.projectKey }, 'INVALID_ANNOTATION'], [{ ...base, extra: 1 }, 'INVALID_ANNOTATION'],
     [{ ...base, kind: 'flag' }, 'INVALID_ANNOTATION'], [{ ...base, op: 'toggle' }, 'INVALID_ANNOTATION'],
     [{ ...base, marker: 'stale' }, 'INVALID_ANNOTATION'], [{ ...base, marker: undefined }, 'INVALID_ANNOTATION'], [{ ...base, marker: ['outdated'] }, 'INVALID_ANNOTATION'],
-    [{ ...base, target: { id: ghost } }, 'INVALID_ANNOTATION'], [{ ...base, type: 'related' }, 'INVALID_ANNOTATION'], [{ ...base, note: 'n' }, 'INVALID_ANNOTATION'],
+    [{ ...base, target: { id: ghost } }, 'INVALID_ANNOTATION'], [{ ...base, type: 'related' }, 'INVALID_ANNOTATION'],
+    // A note rides on an add of either kind (a valid noted marker add is the previous test); a remove carries none, and the
+    // refusal comes before the note's content: a blank note on a remove is still INVALID_ANNOTATION, never INVALID_NOTE.
+    [{ ...base, op: 'remove', note: 'n' }, 'INVALID_ANNOTATION'], [{ ...base, op: 'remove', note: '   ' }, 'INVALID_ANNOTATION'],
+    [{ ...base, marker: 'verified', op: 'remove', note: 'n' }, 'INVALID_ANNOTATION'],
+    // A marker still forbids target and type — verified included — and the marker enum is checked before the note.
+    [{ ...base, marker: 'verified', target: { id: ghost } }, 'INVALID_ANNOTATION'], [{ ...base, marker: 'verified', type: 'related' }, 'INVALID_ANNOTATION'],
+    [{ ...base, marker: 'stale', note: 'n' }, 'INVALID_ANNOTATION'], [{ ...base, marker: 'stale', note: '   ' }, 'INVALID_ANNOTATION'],
+    // A malformed add note on a marker is INVALID_NOTE, whatever the marker: blank, over-long, non-string, null, ill-formed, expanding.
+    [{ ...base, note: '   ' }, 'INVALID_NOTE'], [{ ...base, note: 'n'.repeat(257) }, 'INVALID_NOTE'], [{ ...base, note: 5 }, 'INVALID_NOTE'],
+    [{ ...base, note: null }, 'INVALID_NOTE'], [{ ...base, note: '\ud800' }, 'INVALID_NOTE'], [{ ...base, note: 'Bearer x '.repeat(28).trim() }, 'INVALID_NOTE'],
+    [{ ...base, marker: 'verified', note: '   ' }, 'INVALID_NOTE'], [{ ...base, marker: 'verified', note: 'n'.repeat(257) }, 'INVALID_NOTE'],
+    [{ ...base, marker: 'verified', note: '\ud800' }, 'INVALID_NOTE'], [{ ...base, marker: 'verified', note: 'Bearer x '.repeat(28).trim() }, 'INVALID_NOTE'],
     [{ kind: 'marker', op: 'add', source: { id } }, 'INVALID_ANNOTATION'],
     [{ kind: 'link', op: 'add', source: { id }, target: { id: ghost } }, 'INVALID_ANNOTATION'],
     [{ kind: 'link', op: 'add', source: { id }, type: 'related' }, 'INVALID_ANNOTATION'],
@@ -461,19 +533,45 @@ test('annotation replay accepts only valid declaration lines: legacy hit/rate ar
     JSON.stringify({ t: 'marker', op: 'add', source: { ...S, extra: 1 }, marker: 'outdated', sid: 's1', agent: null, ts: TS }), // endpoint extra key
     linkLine('add', S, T, 'related', { note: ' untrimmed ' }), // untrimmed note
     linkLine('add', S, T, 'related', { note: 'x'.repeat(257) }), // over-long note
-    linkLine('remove', S, T, 'related', { note: 'x' }), // note on a remove
-    JSON.stringify({ t: 'marker', op: 'add', source: S, marker: 'outdated', sid: 's1', agent: null, ts: TS, note: 'x' }), // note on a marker
+    linkLine('remove', S, T, 'related', { note: 'x' }), // note on a link remove
     JSON.stringify({ t: 'marker', op: 'add', source: S, marker: 'outdated', type: 'related', sid: 's1', agent: null, ts: TS }), // mismatched field
     JSON.stringify({ t: 'marker', op: 'add', source: S, marker: 'outdated', sid: 's1', agent: 'lead', ts: TS, id: ID_A, layer: 'entries' }), // legacy-shaped extras
     JSON.stringify({ t: 'rate', id: ID_A, layer: 'entries', score: 9, sid: 's1', agent: 'lead', ts: TS }), // invalid legacy line
     JSON.stringify({ t: 'hit', id: ID_A, layer: 'entries', q: false, sid: 's1', ts: TS }),
     JSON.stringify({ t: 'hit', id: 'not-hex', layer: 'entries', q: true, sid: 's1', ts: TS }),
+    // Revision 2. A marker note obeys the same wire shape, on an add only; no remove carries one — a marker's, verified's or
+    // an override's. A noted marker add is VALID and has left this set.
+    markerLine('remove', S, 'outdated', { note: 'x' }), // note on a marker remove
+    markerLine('remove', S, 'verified', { note: 'x' }), // ... on a verified remove
+    markerLine('remove', S, 'verified', { note: 'x', override: true }), // ... on an override remove
+    markerLine('add', S, 'outdated', { note: ' untrimmed ' }), // untrimmed marker note
+    markerLine('add', S, 'verified', { note: 'x'.repeat(257) }), // over-long marker note
+    markerLine('add', S, 'verified', { note: '' }), // blank
+    markerLine('add', S, 'verified', { note: 5 }), // non-string
+    markerLine('add', S, 'verified', { note: null }),
+    markerLine('add', S, 'verified', { note: '\ud800' }), // ill-formed
+    JSON.stringify({ t: 'marker', op: 'add', source: S, marker: 'verified', target: T, sid: 's1', agent: 'lead', ts: TS }), // a marker carries no target
+    JSON.stringify({ t: 'marker', op: 'add', source: S, marker: 'verified', type: 'related', sid: 's1', agent: 'lead', ts: TS }), // ... nor a type
+    markerLine('add', S, 'verified', { override: true }), // override on an add, verified included
+    markerLine('remove', S, 'verified', { override: false }), // only the literal true
+    JSON.stringify({ t: 'marker', op: 'add', source: S, marker: 'verified', sid: 's1', agent: 'lead', ts: TS, extra: 1 }), // extra key
   ];
-  await seed(store, 'usage.jsonl', [markerLine('add', S, 'outdated'), linkLine('add', S, T, 'related', { note: 'why' }), hitLine(), rateLine(), ...malformed]);
+  // Valid: a noted warning add, a noted and an unnoted verified attestation and a noted link, then the two legacy lines, then
+  // the two verified withdrawals — an ordinary remove by its own actor and a writer's override remove.
+  const accepted = [
+    markerLine('add', S, 'outdated', { note: 'Recheck the dependency assumptions' }),
+    markerLine('add', S, 'verified', { note: 'Against commit abc; 190/190 tests' }),
+    markerLine('add', S, 'verified', { sid: 's2', agent: 'researcher' }),
+    linkLine('add', S, T, 'related', { note: 'why' }),
+    markerLine('remove', S, 'verified', { sid: 's2', agent: 'researcher' }),
+    markerLine('remove', S, 'verified', { sid: 's3', agent: 'loop-orchestrator', override: true }),
+  ];
+  await seed(store, 'usage.jsonl', [...accepted.slice(0, 4), hitLine(), rateLine(), ...malformed, ...accepted.slice(4)]);
   const status = await store.annotationStatus();
-  assert.equal(status.annotationEvents, 2);
-  assert.deepEqual(status.annotationCoverage, projectCoverage([row(store.projectKey, 2, { skippedLines: malformed.length })], false));
-  // The legacy view keeps its exact coverage shape, replays only the two valid legacy lines and forms no annotation group.
+  assert.equal(status.annotationEvents, accepted.length);
+  assert.deepEqual(status.annotationCoverage, projectCoverage([row(store.projectKey, accepted.length, { skippedLines: malformed.length })], false));
+  // The legacy view is untouched by every declaration line, valid or malformed: its exact coverage shape, only the two valid
+  // legacy lines, and no annotation group.
   const legacy = await store.readUsage(store.projectKey);
   assert.deepEqual(legacy.coverage, { replayed: 2, truncated: false, filesConsidered: 1 });
   assert.deepEqual(legacy.events.map(e => e.t), ['hit', 'rate']);
@@ -481,14 +579,33 @@ test('annotation replay accepts only valid declaration lines: legacy hit/rate ar
   assert.deepEqual(summary.coverage, { replayed: 2, truncated: false, filesConsidered: 1 });
   assert.equal(summary.items.length, 1);
   assert.deepEqual([summary.items[0].hits, summary.items[0].ratings.count, summary.items[0].ratings.avg], [1, 1, 5]);
-  // The internal replay returns exactly the accepted declarations in append order.
+  assert.deepEqual([Object.keys(summary.items[0]), Object.keys(summary.items[0].ratings), Object.keys(summary.items[0].ratings.last)],
+    [['projectKey', 'layer', 'id', 'hits', 'distinctSessions', 'ratings', 'lastSeenAt'], ['count', 'avg', 'last'], ['score', 'agent', 'ts']]); // the legacy summary shapes
+  // The internal replay returns exactly the accepted declarations in append order, the notes and the override preserved.
   const { events } = await store.readAnnotationUsage(store.projectKey);
-  assert.deepEqual(events.map(e => [e.t, e.op, e.marker ?? e.type]), [['marker', 'add', 'outdated'], ['link', 'add', 'related']]);
-  assert.equal(events[1].note, 'why');
-  // The same log through projection: observations stay visible while coverage is honestly incomplete.
-  const projected = await store.projectAnnotations([S]);
-  assert.deepEqual(projected.states[0].warnings, ['outdated']);
+  assert.deepEqual(events, accepted.map(line => JSON.parse(line)));
+  assert.deepEqual(events.map(e => [e.t, e.op, e.marker ?? e.type, e.note ?? null, e.override ?? null]), [
+    ['marker', 'add', 'outdated', 'Recheck the dependency assumptions', null],
+    ['marker', 'add', 'verified', 'Against commit abc; 190/190 tests', null],
+    ['marker', 'add', 'verified', null, null],
+    ['link', 'add', 'related', 'why', null],
+    ['marker', 'remove', 'verified', null, null],
+    ['marker', 'remove', 'verified', null, true],
+  ]);
+  // The same log through projection: the noted warning keeps its provenance while coverage is honestly incomplete, and both
+  // verified attestations are gone — one withdrawn by its own actor, one cleared key-wide by the override.
+  const projected = await store.projectAnnotations([S, T]);
+  assert.deepEqual(projected.states, [
+    presented(S, { warnings: ['outdated'], related: [{ ...T, type: 'related', direction: 'outgoing', note: 'why' }], warningDetails: [{ marker: 'outdated', agent: 'lead', at: TS, holderCount: 1, note: 'Recheck the dependency assumptions' }] }),
+    presented(T, { related: [{ ...S, type: 'related', direction: 'incoming', note: 'why' }] }),
+  ]);
   assert.equal(projected.annotationCoverage.complete, false);
+  // Proof by control: a log holding the two legacy lines alone replays and summarizes to exactly the same legacy result.
+  await seed(other, 'usage.jsonl', [hitLine(), rateLine()]);
+  const control = await other.usageSummary(other.projectKey);
+  assert.deepEqual([summary.coverage, control.coverage], [{ replayed: 2, truncated: false, filesConsidered: 1 }, { replayed: 2, truncated: false, filesConsidered: 1 }]);
+  assert.deepEqual(summary.items.map(({ projectKey, ...item }) => item), control.items.map(({ projectKey, ...item }) => item));
+  assert.deepEqual(await other.readUsage(other.projectKey), legacy);
 });
 
 test('a known malformed partial tail counts once unless it is the byte-cut head; an empty log is complete', async t => {
@@ -581,8 +698,8 @@ test('a complete line that is not well-formed UTF-8 is malformed on its raw byte
   assert.deepEqual(replayed, row(key, 1, { skippedLines: bad.length }));
   const projected = await store.projectAnnotations([S, T]);
   assert.deepEqual(projected.states, [
-    { ...S, warnings: ['controversial'], related: [], relatedTruncated: false }, // no repaired "outdated" opinion
-    { ...T, warnings: [], related: [], relatedTruncated: false }, // no repaired edge
+    presented(S, { warnings: ['controversial'], warningDetails: [{ marker: 'controversial', agent: 'lead', at: TS, holderCount: 1 }] }), // no repaired "outdated" opinion, so no row for it
+    presented(T), // no repaired edge
   ]);
   assert.equal(projected.annotationCoverage.complete, false); // corruption is never a complete observation
   assert.deepEqual(await store.annotationStatus(), { annotationEvents: 1, annotationCoverage: projectCoverage([row(key, 1, { skippedLines: bad.length })], false) });
@@ -597,7 +714,7 @@ test('a complete line that is not well-formed UTF-8 is malformed on its raw byte
   await seed(store, 'usage.jsonl', genuine);
   assert.deepEqual(await store.readAnnotationUsage(key), { events: genuine.map(line => JSON.parse(line)), row: row(key, 2) });
   const kept = await store.projectAnnotations([S, T]);
-  assert.deepEqual(kept.states[0], { ...S, warnings: ['outdated'], related: [{ ...T, type: 'related', direction: 'outgoing', note: 'replaced \uFFFD here' }], relatedTruncated: false });
+  assert.deepEqual(kept.states[0], presented(S, { warnings: ['outdated'], related: [{ ...T, type: 'related', direction: 'outgoing', note: 'replaced \uFFFD here' }], warningDetails: [{ marker: 'outdated', agent: 'le\uFFFDad', at: TS, holderCount: 1 }] }));
   assert.equal(kept.annotationCoverage.complete, true);
   // Physical-byte accounting is unchanged: an equally long corrupt line occupies the same window as a
   // valid one, so the head cut and truncation are identical and only the replay/skip counts differ.
@@ -719,7 +836,7 @@ test('a symlinked project home or projects root (junctions) is an unavailable re
   assert.equal((await fs.readdir(realHome)).includes('usage.jsonl'), true);
   assert.deepEqual(await store.annotationStatus(), { annotationEvents: null, annotationCoverage: projectCoverage([UNAVAILABLE(key)], false) });
   const projected = await store.projectAnnotations([endpoint(a)]);
-  assert.deepEqual(projected.states, [{ ...endpoint(a), warnings: [], related: [], relatedTruncated: false }]);
+  assert.deepEqual(projected.states, [presented(endpoint(a))]);
   assert.deepEqual(projected.annotationCoverage, storeCoverage([UNAVAILABLE(key)], { complete: false }));
   await assert.rejects(store.annotate(marker(a.id, 'outdated'), context), /^Error: ANNOTATION_SOURCE_UNRESOLVABLE$/);
   await fs.rmdir(home); // removes the junction only
@@ -759,7 +876,7 @@ test('valid-key symlink and non-directory entries are catalog candidates: ordere
     [row(store.projectKey, 1), UNAVAILABLE(linkKey), UNAVAILABLE(fileKey), EMPTY_PROJECT('2'.repeat(64))],
     { complete: false }, // an unavailable candidate is never "fully observed"
   ));
-  assert.deepEqual(listed.states, [{ ...endpoint(a), warnings: ['outdated'], related: [], relatedTruncated: false }]); // the decoy opinion never surfaced
+  assert.deepEqual(listed.states, [presented(endpoint(a), { warnings: ['outdated'], warningDetails: [{ marker: 'outdated', agent: 'lead', at: (await seeded(store))[0].ts, holderCount: 1 }] })]); // the decoy opinion never surfaced
   assert.deepEqual(await fs.readdir(decoy), ['usage.jsonl']); // never followed: no lock file, nothing written through the link
   assert.equal(await fs.readFile(join(projects, fileKey), 'utf8'), 'not a directory'); // never turned into a home
   // Selected by subjects they are the same unavailable rows, in priority order — not missing rows.
@@ -832,9 +949,11 @@ test('fold: distinct session/agent opinions, actor-only removal, duplicate adds,
   ]);
   const first = await store.projectAnnotations([S, T]);
   assert.deepEqual(first.annotationCoverage, storeCoverage([row(key, 13)])); // one replay for the whole page
+  // Provenance: one row per explicit warning in enum order — the latest surviving add of each key (s2's outdated, s3/other's
+  // repeated controversial) with its holder count. s1's withdrawn adds are gone, and `other`'s identical repeat counts once.
   assert.deepEqual(first.states, [
-    { ...S, warnings: ['outdated', 'controversial'], related: [{ ...T, type: 'related', direction: 'outgoing', note: 'n2' }, { ...T, type: 'related', direction: 'incoming' }], relatedTruncated: false }, // the reverse edge is visible from both ends
-    { ...T, warnings: [], related: [{ ...S, type: 'related', direction: 'outgoing' }, { ...S, type: 'related', direction: 'incoming', note: 'n2' }], relatedTruncated: false },
+    presented(S, { warnings: ['outdated', 'controversial'], related: [{ ...T, type: 'related', direction: 'outgoing', note: 'n2' }, { ...T, type: 'related', direction: 'incoming' }], warningDetails: [{ marker: 'outdated', agent: 'researcher', at: TS, holderCount: 1 }, { marker: 'controversial', agent: 'other', at: TS, holderCount: 1 }] }), // the reverse edge is visible from both ends
+    presented(T, { related: [{ ...S, type: 'related', direction: 'outgoing' }, { ...S, type: 'related', direction: 'incoming', note: 'n2' }] }),
   ]);
   await fs.appendFile(usagePath(store), [
     markerLine('remove', S, 'outdated', { sid: 's2', agent: 'researcher' }), // the last opinion goes, so the warning goes
@@ -845,6 +964,7 @@ test('fold: distinct session/agent opinions, actor-only removal, duplicate adds,
   ].map(line => line + '\n').join(''));
   const second = await store.projectAnnotations([S]);
   assert.deepEqual(second.states[0].warnings, ['controversial']); // outdated lost its last opinion; controversial keeps s3/other's
+  assert.deepEqual(second.states[0].warningDetails, [{ marker: 'controversial', agent: 'other', at: TS, holderCount: 1 }]); // and so its row goes with it
   assert.deepEqual(second.states[0].related, [
     { ...T, type: 'supersedes', direction: 'outgoing' }, // no note: s1's older noted add was withdrawn
     { ...T, type: 'related', direction: 'outgoing' }, // no note: the newest surviving add carries none
@@ -859,7 +979,7 @@ test('fold gaps: a repeated remove is harmless, withdrawing the newest note owne
   // (i) A repeated remove by the same actor adds no visible state and is no negative opinion of its own.
   await seed(store, 'usage.jsonl', [markerLine('add', S, 'outdated', { sid: 's1' }), markerLine('remove', S, 'outdated', { sid: 's1' }), markerLine('remove', S, 'outdated', { sid: 's1' })]);
   const twice = await store.projectAnnotations([S]);
-  assert.deepEqual(twice.states[0], { ...S, warnings: [], related: [], relatedTruncated: false });
+  assert.deepEqual(twice.states[0], presented(S)); // six presentation fields, all at their empty defaults
   assert.deepEqual(twice.annotationCoverage, storeCoverage([row(key, 3)])); // both removes are retained declarations
   // (ii) The note belongs to the most recent surviving add: withdrawing that owner reveals the older note.
   await seed(store, 'usage.jsonl', [linkLine('add', S, T, 'related', { sid: 's1', agent: 'lead', note: 'old' }), linkLine('add', S, T, 'related', { sid: 's2', agent: 'lead', note: 'new' })]);
@@ -910,6 +1030,8 @@ test('warnings follow the enum order; related sorts by type, then outgoing befor
   assert.deepEqual(states, [
     {
       ...X, warnings: ['outdated', 'contradictory', 'controversial'],
+      // Rows for the explicit markers only, in enum order: `contradictory` here is edge-derived alone and has no row.
+      warningDetails: [{ marker: 'outdated', agent: 'lead', at: TS, holderCount: 1 }, { marker: 'controversial', agent: 'lead', at: TS, holderCount: 2 }],
       related: [
         { ...N('1'), type: 'contradicts', direction: 'outgoing' },
         { ...N('2'), type: 'contradicts', direction: 'incoming' },
@@ -921,11 +1043,16 @@ test('warnings follow the enum order; related sorts by type, then outgoing befor
         { ...N('6'), type: 'same-task', direction: 'incoming' },
       ],
       relatedTruncated: false,
+      verified: [],
+      verifiedTruncated: false,
     },
     {
       ...Xk, warnings: ['outdated', 'contradictory'], // the entries-layer markers never leak into the knowledge identity
+      warningDetails: [{ marker: 'outdated', agent: 'lead', at: TS, holderCount: 1 }], // explicit-only, as on the entries identity
       related: [{ ...N('9'), type: 'contradicts', direction: 'outgoing' }, { ...X, type: 'related', direction: 'incoming' }],
       relatedTruncated: false,
+      verified: [],
+      verifiedTruncated: false,
     },
   ]);
   // Withdrawing every contradicts edge at X removes the projected warning, never the explicit markers.
@@ -974,9 +1101,9 @@ test('incoming edges from a project with no page hit are visible; subjects dedup
   assert.deepEqual(page.annotationCoverage, storeCoverage([EMPTY_PROJECT(store.projectKey), row(other.projectKey, 2)])); // subjects first, then the catalog
   const from = { ...endpoint(q, 'entries', other.projectKey) };
   assert.deepEqual(page.states, [
-    { ...endpoint(a), warnings: ['contradictory'], related: [{ ...from, type: 'contradicts', direction: 'incoming' }], relatedTruncated: false },
-    { ...endpoint(k, 'knowledge'), warnings: [], related: [{ ...from, type: 'related', direction: 'incoming' }], relatedTruncated: false }, // cross-layer, cross-project
-    { ...endpoint(b), warnings: [], related: [], relatedTruncated: false },
+    presented(endpoint(a), { warnings: ['contradictory'], related: [{ ...from, type: 'contradicts', direction: 'incoming' }] }), // edge-only contradictory: the warning, no warningDetails row
+    presented(endpoint(k, 'knowledge'), { related: [{ ...from, type: 'related', direction: 'incoming' }] }), // cross-layer, cross-project
+    presented(endpoint(b)),
   ]);
   assert.equal((await store.annotationStatus()).annotationEvents, 0); // status never discovers incoming relations from other projects
 });
@@ -1030,8 +1157,8 @@ test('knowledge-off hides every event involving a knowledge endpoint, including 
   const off = await store.projectAnnotations([X, Xk], { knowledgeLayer: false });
   assert.deepEqual(off.annotationCoverage, on.annotationCoverage); // the hidden events were replayed and their bytes counted
   assert.deepEqual(off.states, [
-    { ...X, warnings: ['outdated'], related: [{ ...Z, type: 'related', direction: 'outgoing' }], relatedTruncated: false }, // no contradictory: its only source was the hidden edge
-    { ...Xk, warnings: [], related: [], relatedTruncated: false }, // no knowledge identity is rendered at all
+    presented(X, { warnings: ['outdated'], related: [{ ...Z, type: 'related', direction: 'outgoing' }], warningDetails: [{ marker: 'outdated', agent: 'lead', at: TS, holderCount: 1 }] }), // no contradictory: its only source was the hidden edge
+    presented(Xk), // no knowledge identity is rendered at all
   ]);
 });
 
@@ -1067,7 +1194,7 @@ test('annotate confirmation degrades honestly after a successful append: the app
   // The projection itself throws: recorded, empty observations, the shared fallback coverage.
   const broken = t.mock.method(store, 'projectAnnotations', async () => { throw Error('REPLAY_FAILED'); });
   assert.deepEqual(await store.annotate(marker(a.id, 'outdated'), context), {
-    recorded: true, source: endpoint(a), states: [{ ...endpoint(a), warnings: [], related: [], relatedTruncated: false }], annotationCoverage: SNAPSHOT_FAILED,
+    recorded: true, source: endpoint(a), states: [presented(endpoint(a))], annotationCoverage: SNAPSHOT_FAILED, // the write is confirmed; the state carries the six default presentation fields
   });
   assert.equal((await seeded(store)).length, 1);
   broken.mock.restore();
@@ -1078,7 +1205,7 @@ test('annotate confirmation degrades honestly after a successful append: the app
   const contended = await store.annotate(marker(a.id, 'controversial'), context);
   assert.equal(contended.recorded, true);
   assert.deepEqual(contended.annotationCoverage, storeCoverage([UNAVAILABLE(store.projectKey)], { complete: false }));
-  assert.deepEqual(contended.states[0], { ...endpoint(a), warnings: [], related: [], relatedTruncated: false });
+  assert.deepEqual(contended.states[0], presented(endpoint(a)));
   refused.mock.restore();
   assert.equal((await seeded(store)).length, 2); // each declaration appended exactly once
   // A lock cleanup failure after the append never turns into a write failure or a retry.
@@ -1091,7 +1218,7 @@ test('annotate confirmation degrades honestly after a successful append: the app
   // A global failure inside the projection (here a malformed replay result reaching the fold)
   // returns the shared fallback instead of throwing; a merely failing replay stays a per-project row.
   const nothing = t.mock.method(store, 'readAnnotationUsage', async () => ({ events: [{}], row: row(store.projectKey, 1) }));
-  assert.deepEqual(await store.projectAnnotations([endpoint(a)]), { states: [{ ...endpoint(a), warnings: [], related: [], relatedTruncated: false }], annotationCoverage: SNAPSHOT_FAILED });
+  assert.deepEqual(await store.projectAnnotations([endpoint(a)]), { states: [presented(endpoint(a))], annotationCoverage: SNAPSHOT_FAILED });
   nothing.mock.restore();
   // An append failure propagates as the write failure it is, and nothing is recorded.
   const diskFull = t.mock.method(store, 'appendUsage', async () => { throw Error('DISK_FULL'); });
@@ -1307,7 +1434,7 @@ test('an authorized override appends exactly one attributed source-home line —
   const withdrawn = await privileged.annotate(marker(a.id, 'outdated', { op: 'remove' }), orch, { overrideCapability: capability });
   assert.deepEqual(Object.keys(withdrawn), ['recorded', 'source', 'states', 'annotationCoverage', 'override']); // override last; no target for a marker
   assert.deepEqual([withdrawn.recorded, withdrawn.override, withdrawn.source], [true, true, endpoint(a)]);
-  assert.deepEqual(withdrawn.states, [{ ...endpoint(a), warnings: [], related: [], relatedTruncated: false }]);
+  assert.deepEqual(withdrawn.states, [presented(endpoint(a))]); // the cleared key leaves no warning and no detail row
   // The other home exists in the fixture (q below), so the catalog replays it too: an empty row after the subject home.
   assert.deepEqual(withdrawn.annotationCoverage, storeCoverage([row(store.projectKey, 2), EMPTY_PROJECT(other.projectKey)]));
   const lines = await seeded(store);
@@ -1325,10 +1452,7 @@ test('an authorized override appends exactly one attributed source-home line —
   const cut = await privileged.annotate({ kind: 'link', op: 'remove', source: { id: a.id }, target: kTarget, type: 'related' }, { sessionID: 's-anon' }, { overrideCapability: capability });
   assert.deepEqual(Object.keys(cut), ['recorded', 'source', 'target', 'states', 'annotationCoverage', 'override']);
   assert.deepEqual([cut.override, cut.source, cut.target], [true, endpoint(a), endpoint(k, 'knowledge')]);
-  assert.deepEqual(cut.states, [
-    { ...endpoint(a), warnings: [], related: [], relatedTruncated: false },
-    { ...endpoint(k, 'knowledge'), warnings: [], related: [], relatedTruncated: false },
-  ]);
+  assert.deepEqual(cut.states, [presented(endpoint(a)), presented(endpoint(k, 'knowledge'))]);
   const cutLine = (await seeded(store))[3];
   assert.deepEqual(Object.keys(cutLine), ['t', 'op', 'source', 'target', 'type', 'sid', 'agent', 'ts', 'override']);
   assert.deepEqual([cutLine.sid, cutLine.agent, cutLine.override, 'note' in cutLine], ['s-anon', null, true, false]);
@@ -1351,7 +1475,7 @@ test('an authorized override appends exactly one attributed source-home line —
   assert.equal(',"override":true'.length, 16); // all the delta adds to a line, and a remove never carries a note
   // Every line is a retained declaration; the widest one replays under the production window.
   assert.deepEqual(await store.annotationStatus(), { annotationEvents: 8, annotationCoverage: projectCoverage([row(store.projectKey, 8)], true) });
-  assert.deepEqual((await store.projectAnnotations([endpoint(k, 'knowledge')])).states[0], { ...endpoint(k, 'knowledge'), warnings: [], related: [], relatedTruncated: false });
+  assert.deepEqual((await store.projectAnnotations([endpoint(k, 'knowledge')])).states[0], presented(endpoint(k, 'knowledge')));
   assert.equal((await fs.readdir(store.projectDir)).includes('usage.lock'), false);
 });
 
@@ -1366,11 +1490,11 @@ test('the confirmation reports override:true only for a successfully appended ov
   const unlink = { kind: 'link', op: 'remove', source: { id: a.id }, target: { id: b.id }, type: 'related' };
   await store.annotate(marker(a.id, 'outdated'), context);
   await store.annotate(link(a.id, b.id, 'related'), context);
-  const empty = [{ ...endpoint(a), warnings: [], related: [], relatedTruncated: false }];
+  const empty = [presented(endpoint(a))];
   // The projection throws after the append: recorded, the shared fallback — and still an override.
   const broken = t.mock.method(store, 'projectAnnotations', async () => { throw Error('REPLAY_FAILED'); });
   assert.deepEqual(await store.annotate(remove, context, authorized), { recorded: true, source: endpoint(a), states: empty, annotationCoverage: SNAPSHOT_FAILED, override: true });
-  assert.deepEqual(await store.annotate(unlink, context, authorized), { recorded: true, source: endpoint(a), target: endpoint(b), states: [...empty, { ...endpoint(b), warnings: [], related: [], relatedTruncated: false }], annotationCoverage: SNAPSHOT_FAILED, override: true });
+  assert.deepEqual(await store.annotate(unlink, context, authorized), { recorded: true, source: endpoint(a), target: endpoint(b), states: [...empty, presented(endpoint(b))], annotationCoverage: SNAPSHOT_FAILED, override: true });
   assert.equal((await seeded(store)).length, 4); // each appended exactly once
   broken.mock.restore();
   // Routing: the authorized override takes the private append route and never store.appendUsage ...
@@ -1451,9 +1575,9 @@ test('replay is strict about override: legal true removes are accepted in append
   assert.deepEqual((await store.readAnnotationUsage(key, { ...RAISED, maxEvents: 5 })).row, row(key, 5, { skippedLines: illegal })); // exactly at the cap: not truncated
   // Projection and status: the override cleared s1's add key-wide; the skipped lines make both incomplete.
   const projected = await store.projectAnnotations([S, T]);
-  assert.deepEqual(projected.states, [
-    { ...S, warnings: [], related: [{ ...T, type: 'supersedes', direction: 'outgoing', note: 'kept' }], relatedTruncated: false },
-    { ...T, warnings: [], related: [{ ...S, type: 'supersedes', direction: 'incoming', note: 'kept' }], relatedTruncated: false },
+  assert.deepEqual(projected.states, [ // the override cleared s1's outdated add key-wide: no warning and no detail row survives it
+    presented(S, { related: [{ ...T, type: 'supersedes', direction: 'outgoing', note: 'kept' }] }),
+    presented(T, { related: [{ ...S, type: 'supersedes', direction: 'incoming', note: 'kept' }] }),
   ]);
   assert.equal(projected.annotationCoverage.complete, false);
   assert.deepEqual(await store.annotationStatus(), { annotationEvents: 5, annotationCoverage: projectCoverage([row(key, 5, { skippedLines: illegal })], false) });
@@ -1494,8 +1618,10 @@ test('fold — marker override: one key-wide remove withdraws every session/agen
   const before = await snapshot(store);
   // One call from a fourth session clears all three opinions on (a, outdated) — and nothing else. The confirmation
   // covers the declaration's own subjects (a marker: its source), so the three-record view comes from the projection.
+  const controversialAt = (await seeded(store))[4].ts; // the fifth line: researcher's surviving controversial add
   const override = await privileged.annotate(marker(a.id, 'outdated', { op: 'remove' }), as('s4', 'loop-orchestrator'), { overrideCapability: capability });
-  assert.deepEqual([override.override, override.states], [true, [{ ...A, warnings: ['controversial'], related: [], relatedTruncated: false }]]);
+  // The cleared key leaves no warning and no row; the surviving controversial add keeps who and when; verified stays empty.
+  assert.deepEqual([override.override, override.states], [true, [presented(A, { warnings: ['controversial'], warningDetails: [{ marker: 'controversial', agent: 'researcher', at: controversialAt, holderCount: 1 }] })]]);
   assert.deepEqual(await show(), [['controversial'], ['outdated'], ['outdated']]);
   // Knowledge off hides only the knowledge-identity events: the override on the entries identity is still in force, and
   // every line is still replayed and counted.
@@ -1545,8 +1671,8 @@ test('fold — link override: one directed edge is cleared for every actor while
   const view = await store.projectAnnotations([S, T]);
   assert.deepEqual(view.annotationCoverage, storeCoverage([row(key, 6)]));
   assert.deepEqual(view.states, [
-    { ...S, warnings: [], related: [{ ...T, type: 'supersedes', direction: 'outgoing', note: 'other type' }, { ...T, type: 'related', direction: 'incoming', note: 'reverse' }], relatedTruncated: false },
-    { ...T, warnings: [], related: [{ ...S, type: 'supersedes', direction: 'incoming', note: 'other type' }, { ...S, type: 'related', direction: 'outgoing', note: 'reverse' }], relatedTruncated: false },
+    presented(S, { related: [{ ...T, type: 'supersedes', direction: 'outgoing', note: 'other type' }, { ...T, type: 'related', direction: 'incoming', note: 'reverse' }] }),
+    presented(T, { related: [{ ...S, type: 'supersedes', direction: 'incoming', note: 'other type' }, { ...S, type: 'related', direction: 'outgoing', note: 'reverse' }] }),
   ]);
   // Redclaration by a cleared actor and by a newcomer: live again, the latest surviving add owning the note.
   await append([
@@ -1801,4 +1927,314 @@ test('independent processes preserve every annotation and legacy append with per
   assert.ok(seen.filesConsidered >= 1 && seen.filesConsidered <= logFiles);
   assert.equal((await fs.readdir(store.projectDir)).includes('usage.lock'), false); // no lock left behind
   assert.deepEqual(await snapshot(store), before); // the fixture records were never touched
+});
+
+// ---- Revision 2: marker provenance (warningDetails), verified attestations, and notes on a marker ----
+
+// A timestamp newer than TS, so "the latest surviving add" (by append ordinal) and "the newest timestamp" can disagree.
+const NEWER = '2026-10-18T00:00:00.000Z';
+
+test('fold — warningDetails: one row per explicit warning in enum order with the exact keys {marker, agent, at, holderCount, note?}; the latest surviving add is chosen by append ordinal, never by timestamp or map order; identical display agents from other sessions count separately; agent may be null; sid never appears', async t => {
+  const { store } = await fixture(t);
+  const S = SUBJECT(store.projectKey);
+  const state = async () => (await store.projectAnnotations([S])).states[0];
+  const append = async lines => fs.appendFile(usagePath(store), lines.map(line => line + '\n').join(''));
+  await seed(store, 'usage.jsonl', [
+    markerLine('add', S, 'outdated', { sid: 'session-one', agent: 'lead', ts: TS }),
+    markerLine('add', S, 'outdated', { sid: 'session-two', agent: 'lead', ts: TS }), // the same display agent from another session: a second holder
+    markerLine('add', S, 'outdated', { sid: 'session-three', agent: null, ts: TS }), // a null host agent
+    markerLine('add', S, 'outdated', { sid: 'session-four', agent: 'auditor', ts: OLDER }), // appended last, yet carrying an OLDER timestamp
+  ]);
+  // The last append wins whatever its timestamp says: the auditor's add is the latest surviving add of the key.
+  assert.deepEqual((await state()).warningDetails, [{ marker: 'outdated', agent: 'auditor', at: OLDER, holderCount: 4 }]);
+  // Never map order: the FIRST actor adds again, last. Its key keeps the first map slot, yet its add is now the latest one.
+  await append([markerLine('add', S, 'outdated', { sid: 'session-one', agent: 'lead', ts: NEWER })]);
+  assert.deepEqual((await state()).warningDetails, [{ marker: 'outdated', agent: 'lead', at: NEWER, holderCount: 4 }]);
+  // Exact row keys and order, no note key when the add carried none — and the session id is never part of a projection.
+  const shown = await state();
+  assert.deepEqual(Object.keys(shown), STATE_KEYS);
+  assert.deepEqual(shown.warningDetails.map(row => Object.keys(row)), [['marker', 'agent', 'at', 'holderCount']]);
+  assert.equal(JSON.stringify(shown).includes('session-'), false);
+  // Enum order with one row per warning, whatever the append order of the warnings themselves.
+  await append([
+    markerLine('add', S, 'controversial', { sid: 'session-five', agent: 'researcher', ts: NEWER }),
+    markerLine('add', S, 'contradictory', { sid: 'session-five', agent: 'researcher' }),
+  ]);
+  assert.deepEqual((await state()).warningDetails.map(row => row.marker), ['outdated', 'contradictory', 'controversial']);
+});
+
+test('fold — warningDetails follow the surviving adds: a same-actor re-add replaces attribution and note entirely, an owner remove reveals the older surviving add, an unrelated remove changes nothing, and a writer override clears exactly that key while other markers and links survive and a later add is live', async t => {
+  const { store, root } = await fixture(t);
+  const capability = Symbol('annotation override');
+  const privileged = await provisioned(root, 'annotations-store', capability);
+  const a = (await store.write({ title: 'a', body: 'a' }, context)).entry;
+  const b = (await store.write({ title: 'b', body: 'b' }, context)).entry;
+  const A = endpoint(a), B = endpoint(b);
+  const state = async () => (await store.projectAnnotations([A])).states[0];
+  const append = async lines => fs.appendFile(usagePath(store), lines.map(line => line + '\n').join(''));
+  await seed(store, 'usage.jsonl', [
+    markerLine('add', A, 'controversial', { sid: 's1', agent: 'lead', note: 'first reason' }),
+    markerLine('add', A, 'controversial', { sid: 's2', agent: 'researcher', note: 'other reason' }),
+    markerLine('add', A, 'outdated', { sid: 's1', agent: 'lead' }), // another marker key on the same record
+    linkLine('add', A, B, 'related', { sid: 's1', agent: 'lead', note: 'pair' }), // and a link
+  ]);
+  // A later add by the same actor replaces attribution and note entirely: none of its older note is kept.
+  await append([markerLine('add', A, 'controversial', { sid: 's1', agent: 'lead' })]);
+  assert.deepEqual((await state()).warningDetails, [
+    { marker: 'outdated', agent: 'lead', at: TS, holderCount: 1 },
+    { marker: 'controversial', agent: 'lead', at: TS, holderCount: 2 }, // no note key
+  ]);
+  await append([markerLine('add', A, 'controversial', { sid: 's1', agent: 'lead', note: 'second reason', ts: NEWER })]);
+  assert.deepEqual((await state()).warningDetails[1], { marker: 'controversial', agent: 'lead', at: NEWER, holderCount: 2, note: 'second reason' });
+  // An unrelated actor's remove changes nothing; the owner's remove deletes its own live add, so the older surviving add shows again.
+  await append([markerLine('remove', A, 'controversial', { sid: 's9', agent: 'newcomer' })]);
+  assert.deepEqual((await state()).warningDetails[1], { marker: 'controversial', agent: 'lead', at: NEWER, holderCount: 2, note: 'second reason' });
+  await append([markerLine('remove', A, 'controversial', { sid: 's1', agent: 'lead' })]);
+  assert.deepEqual((await state()).warningDetails, [
+    { marker: 'outdated', agent: 'lead', at: TS, holderCount: 1 },
+    { marker: 'controversial', agent: 'researcher', at: TS, holderCount: 1, note: 'other reason' },
+  ]);
+  // A writer's override clears exactly (A, controversial): the other marker key and the link survive, and the result says so.
+  const override = await privileged.annotate(marker(a.id, 'controversial', { op: 'remove' }), { agent: 'loop-orchestrator', sessionID: 'orch' }, { overrideCapability: capability });
+  assert.deepEqual([override.override, Object.keys(override).at(-1)], [true, 'override']); // the indicator stays the last key
+  assert.deepEqual(override.states, [presented(A, { warnings: ['outdated'], related: [{ ...B, type: 'related', direction: 'outgoing', note: 'pair' }], warningDetails: [{ marker: 'outdated', agent: 'lead', at: TS, holderCount: 1 }] })]);
+  // A later add, by anyone, is live again.
+  await append([markerLine('add', A, 'controversial', { sid: 's7', agent: 'latecomer', note: 'rechecked' })]);
+  assert.deepEqual((await state()).warningDetails.map(row => [row.marker, row.agent, row.holderCount]), [['outdated', 'lead', 1], ['controversial', 'latecomer', 1]]);
+});
+
+test('fold — verified is a positive, time-scoped attestation: rows are {agent, at, note?} newest append first; it coexists with outdated and neither withdraws the other; an ordinary remove withdraws only its actor; an override clears that key alone; a later attestation is live', async t => {
+  const { store, root } = await fixture(t);
+  const capability = Symbol('annotation override');
+  const privileged = await provisioned(root, 'annotations-store', capability);
+  const a = (await store.write({ title: 'a', body: 'a' }, context)).entry;
+  const b = (await store.write({ title: 'b', body: 'b' }, context)).entry;
+  const A = endpoint(a);
+  const state = async () => (await store.projectAnnotations([A])).states[0];
+  const as = (sessionID, agent) => ({ sessionID, agent });
+  const orch = as('orch', 'loop-orchestrator');
+  const noted = await store.annotate(marker(a.id, 'verified', { note: 'Against commit abc; 190/190 tests' }), as('s1', 'reviewer'));
+  const stamps = (await seeded(store)).map(line => line.ts);
+  assert.deepEqual([noted.recorded, noted.states[0].warnings, noted.states[0].verified], [true, [], [{ agent: 'reviewer', at: stamps[0], note: 'Against commit abc; 190/190 tests' }]]); // never a warning
+  await store.annotate(marker(a.id, 'verified'), as('s2', 'reviewer')); // the same display agent from another session: a separate attestation
+  await store.annotate(marker(a.id, 'verified'), { sessionID: 's3' }); // no host agent: null
+  await store.annotate(marker(a.id, 'outdated'), as('s4', 'auditor'));
+  stamps.push(...(await seeded(store)).slice(1).map(line => line.ts));
+  const current = await state();
+  assert.deepEqual(current.verified, [{ agent: null, at: stamps[2] }, { agent: 'reviewer', at: stamps[1] }, { agent: 'reviewer', at: stamps[0], note: 'Against commit abc; 190/190 tests' }]); // newest append first
+  assert.deepEqual([current.warnings, current.verifiedTruncated], [['outdated'], false]); // verified and outdated coexist: neither clears the other
+  // An unrelated actor's ordinary remove withdraws nothing; the owner's withdraws only its own attestation.
+  await store.annotate(marker(a.id, 'verified', { op: 'remove' }), as('s9', 'newcomer'));
+  assert.equal((await state()).verified.length, 3);
+  await store.annotate(marker(a.id, 'verified', { op: 'remove' }), as('s3'));
+  assert.deepEqual((await state()).verified.map(row => row.agent), ['reviewer', 'reviewer']);
+  // A writer's override of `outdated` clears that key alone: every attestation and the link survive ...
+  await store.annotate(link(a.id, b.id, 'related'), as('s1', 'reviewer'));
+  const flagged = await privileged.annotate(marker(a.id, 'outdated', { op: 'remove' }), orch, { overrideCapability: capability });
+  assert.deepEqual([flagged.override, flagged.states[0].warnings, flagged.states[0].verified.length, flagged.states[0].related.length], [true, [], 2, 1]);
+  // ... and an override of `verified` clears the attestations alone: a re-declared outdated and the link stay intact.
+  await store.annotate(marker(a.id, 'outdated'), as('s5', 'auditor'));
+  const cleared = await privileged.annotate(marker(a.id, 'verified', { op: 'remove' }), orch, { overrideCapability: capability });
+  assert.deepEqual([cleared.override, cleared.states[0].warnings, cleared.states[0].verified, cleared.states[0].verifiedTruncated, cleared.states[0].related.length], [true, ['outdated'], [], false, 1]);
+  assert.deepEqual(cleared.states[0].warningDetails.map(row => [row.marker, row.agent, row.holderCount]), [['outdated', 'auditor', 1]]);
+  // The ten retained lines so far: every add field-less, exactly the two writer removes stamped.
+  const lines = await seeded(store);
+  assert.deepEqual([lines.length, ...lines.map(line => [line.t, line.op, line.marker ?? line.type, line.override ?? null])], [
+    10,
+    ['marker', 'add', 'verified', null], ['marker', 'add', 'verified', null], ['marker', 'add', 'verified', null], ['marker', 'add', 'outdated', null],
+    ['marker', 'remove', 'verified', null], ['marker', 'remove', 'verified', null], ['link', 'add', 'related', null],
+    ['marker', 'remove', 'outdated', true], ['marker', 'add', 'outdated', null], ['marker', 'remove', 'verified', true],
+  ]);
+  // A later attestation is live again.
+  const again = await store.annotate(marker(a.id, 'verified'), as('s6', 'latecomer'));
+  assert.deepEqual(again.states[0].verified.map(row => row.agent), ['latecomer']);
+});
+
+test('fold — verified is capped at exactly 20 surviving holders, newest append first across generations and whatever the timestamps; verifiedTruncated flags one more; a withdrawn holder surfaces the cut one', async t => {
+  const { store } = await fixture(t);
+  const key = store.projectKey, S = SUBJECT(key);
+  const holder = i => `holder-${String(i).padStart(2, '0')}`;
+  // Exactly twenty holders over two generations: the OLDER generation carries the NEWER timestamps, and inside the current log
+  // the OLDER timestamp is appended last. One display agent for all of them: every row differs by its note alone.
+  await seed(store, 'usage.1.jsonl', Array.from({ length: 10 }, (_, i) => markerLine('add', S, 'verified', { sid: holder(i), agent: 'reviewer', ts: TS, note: `evidence-${i}` })));
+  await seed(store, 'usage.jsonl', [
+    ...Array.from({ length: 9 }, (_, i) => markerLine('add', S, 'verified', { sid: holder(i + 10), agent: 'reviewer', ts: OLDER, note: `evidence-${i + 10}` })),
+    markerLine('add', S, 'verified', { sid: holder(19), agent: 'reviewer', ts: TS, note: 'evidence-19' }),
+  ]);
+  const page = await store.projectAnnotations([S]);
+  const current = page.states[0];
+  assert.deepEqual([current.verified.length, current.verifiedTruncated, page.annotationCoverage.complete], [20, false, true]); // exactly twenty: not truncated, and a complete replay
+  assert.deepEqual(current.verified.map(row => row.note), Array.from({ length: 20 }, (_, i) => `evidence-${19 - i}`)); // append order across generations, never timestamp order
+  assert.ok(current.verified.every(row => row.agent === 'reviewer' && Object.keys(row).join() === 'agent,at,note'));
+  assert.deepEqual([current.warnings, current.warningDetails], [[], []]); // twenty attestations are still no warning
+  const notes = async () => {
+    const { verified, verifiedTruncated } = (await store.projectAnnotations([S])).states[0];
+    return [verified.map(row => row.note), verifiedTruncated];
+  };
+  const append = line => fs.appendFile(usagePath(store), line + '\n');
+  // A twenty-first holder: still twenty rows, now flagged — and the one cut is the OLDEST append (holder 0).
+  await append(markerLine('add', S, 'verified', { sid: holder(20), agent: 'reviewer', note: 'evidence-20' }));
+  assert.deepEqual(await notes(), [Array.from({ length: 20 }, (_, i) => `evidence-${20 - i}`), true]);
+  // The newest holder withdraws its own attestation: the cut one surfaces again and the flag drops.
+  await append(markerLine('remove', S, 'verified', { sid: holder(20), agent: 'reviewer' }));
+  assert.deepEqual(await notes(), [Array.from({ length: 20 }, (_, i) => `evidence-${19 - i}`), false]);
+  // Identical-looking rows are still separate attestations: twenty anonymous holders sharing one stamp.
+  await fs.rm(usagePath(store, 'usage.1.jsonl'));
+  await seed(store, 'usage.jsonl', Array.from({ length: 20 }, (_, i) => markerLine('add', S, 'verified', { sid: holder(i), ts: TS })));
+  const alike = (await store.projectAnnotations([S])).states[0];
+  assert.deepEqual([alike.verified.length, alike.verifiedTruncated, new Set(alike.verified.map(row => JSON.stringify(row))).size], [20, false, 1]);
+  assert.deepEqual(alike.verified[0], { agent: 'lead', at: TS }); // {agent, at}: no note key when none was given
+});
+
+test('fold — contradictory detail is explicit-marker-only: an edge-derived warning has no row, a clipped or withdrawn edge never touches the row, the row never describes the edge, and related keeps its exact link shape', async t => {
+  const { store } = await fixture(t);
+  const key = store.projectKey, S = SUBJECT(key), N = SUBJECT(key, 'e'.repeat(64));
+  const ids = Array.from({ length: 25 }, (_, i) => i.toString(16).padStart(2, '0').repeat(32)); // lexical order equals numeric order
+  const append = async lines => fs.appendFile(usagePath(store), lines.map(line => line + '\n').join(''));
+  const view = async () => (await store.projectAnnotations([S])).states[0];
+  await seed(store, 'usage.jsonl', [linkLine('add', S, N, 'contradicts', { sid: 's1', agent: 'lead', note: 'edge note' })]);
+  const edgeOnly = await view();
+  assert.deepEqual([edgeOnly.warnings, edgeOnly.warningDetails, edgeOnly.related], [['contradictory'], [], [{ ...N, type: 'contradicts', direction: 'outgoing', note: 'edge note' }]]); // edge-only: the warning, no row, and the note stays on the link
+  // An explicit marker beside twenty-six contradicts edges (six of them clipped): exactly one row, about the marker alone.
+  await append(ids.map(id => linkLine('add', S, SUBJECT(key, id), 'contradicts', { sid: 's1', agent: 'lead' })));
+  await append([markerLine('add', S, 'contradictory', { sid: 's2', agent: 'researcher', ts: NEWER, note: 'claim conflicts with the design' })]);
+  let current = await view();
+  assert.deepEqual([current.warnings, current.relatedTruncated, current.related.length], [['contradictory'], true, 20]);
+  assert.deepEqual(current.warningDetails, [{ marker: 'contradictory', agent: 'researcher', at: NEWER, holderCount: 1, note: 'claim conflicts with the design' }]);
+  assert.ok(current.related.every(relation => relation.note !== 'claim conflicts with the design')); // the marker's note never leaks into a relation
+  for (const relation of current.related) assert.deepEqual(Object.keys(relation).filter(name => name !== 'note'), ['projectKey', 'layer', 'id', 'type', 'direction']); // the link shape is unchanged: no agent, at or holderCount
+  // Withdrawing the marker leaves the edge-derived warning — with no row again.
+  await append([markerLine('remove', S, 'contradictory', { sid: 's2', agent: 'researcher' })]);
+  assert.deepEqual([(await view()).warnings, (await view()).warningDetails], [['contradictory'], []]);
+  // Withdrawing every edge (a writer's override on each) leaves the re-declared marker and its row, relation-free.
+  await append([
+    markerLine('add', S, 'contradictory', { sid: 's3', agent: 'auditor' }),
+    ...[N, ...ids.map(id => SUBJECT(key, id))].map(target => linkLine('remove', S, target, 'contradicts', { sid: 'orch', agent: 'loop-orchestrator', override: true })),
+  ]);
+  current = await view();
+  assert.deepEqual([current.warnings, current.warningDetails, current.related, current.relatedTruncated], [['contradictory'], [{ marker: 'contradictory', agent: 'auditor', at: TS, holderCount: 1 }], [], false]);
+  assert.equal((await store.projectAnnotations([S])).annotationCoverage.complete, true); // the display bound never touched coverage
+});
+
+test('defense in depth on marker notes: a disk note that is legal on the wire but would expand past the bound under projection redaction is omitted without dropping its row — no older note substituted — and a short secret-like disk note is re-redacted for display', async t => {
+  const { store } = await fixture(t);
+  const S = SUBJECT(store.projectKey);
+  // 'Bearer x' (8 units) redacts to 'Bearer [REDACTED]' (17): twenty-eight of them are 251 units on disk and 503 once redacted.
+  const expanding = 'Bearer x '.repeat(28).trim();
+  assert.equal(expanding.length, 251);
+  await seed(store, 'usage.jsonl', [
+    markerLine('add', S, 'outdated', { sid: 's1', agent: 'lead', note: 'fine' }),
+    markerLine('add', S, 'outdated', { sid: 's2', agent: 'researcher', note: expanding }), // the latest surviving add: its note cannot be displayed
+    markerLine('add', S, 'verified', { sid: 's3', agent: 'auditor', note: expanding }),
+    markerLine('add', S, 'controversial', { sid: 's1', agent: 'lead', note: 'see password: hunter2' }), // secret-like text that was never redacted on disk
+  ]);
+  const projected = await store.projectAnnotations([S]);
+  assert.equal(projected.annotationCoverage.complete, true); // every line is valid: the omission is display-only, never a coverage signal
+  const [state] = projected.states;
+  assert.deepEqual(state.warningDetails, [
+    { marker: 'outdated', agent: 'researcher', at: TS, holderCount: 2 }, // the row stays, its note is omitted, and NOT replaced by the older 'fine'
+    { marker: 'controversial', agent: 'lead', at: TS, holderCount: 1, note: 'see password=[REDACTED]' },
+  ]);
+  assert.deepEqual(state.verified, [{ agent: 'auditor', at: TS }]); // the attestation row stays too, its note omitted
+  assert.equal('note' in state.warningDetails[0], false);
+  // Projection never writes: the stored lines keep their notes exactly as written.
+  assert.deepEqual((await seeded(store)).map(line => line.note), ['fine', expanding, expanding, 'see password: hunter2']);
+  // Once the expanding note's owner withdraws, the older surviving add shows again — with its own fine note.
+  await fs.appendFile(usagePath(store), markerLine('remove', S, 'outdated', { sid: 's2', agent: 'researcher' }) + '\n');
+  assert.deepEqual((await store.projectAnnotations([S])).states[0].warningDetails[0], { marker: 'outdated', agent: 'lead', at: TS, holderCount: 1, note: 'fine' });
+});
+
+test('fold — identity is the full (projectKey, layer, id): the same id in another layer or another project carries its own warnings, details and attestations, and knowledgeLayer=false hides the knowledge identity alone', async t => {
+  const { store, other } = await fixture(t);
+  const id = 'e'.repeat(64);
+  const X = SUBJECT(store.projectKey, id), Xk = SUBJECT(store.projectKey, id, 'knowledge'), Xo = SUBJECT(other.projectKey, id);
+  await seed(store, 'usage.jsonl', [
+    markerLine('add', X, 'verified', { sid: 's1', agent: 'lead', note: 'entries evidence' }),
+    markerLine('add', X, 'outdated', { sid: 's1', agent: 'lead', note: 'entries reason' }),
+    markerLine('add', Xk, 'verified', { sid: 's2', agent: 'researcher', note: 'knowledge evidence' }),
+    markerLine('add', Xk, 'controversial', { sid: 's2', agent: 'researcher' }),
+  ]);
+  await seed(other, 'usage.jsonl', [
+    markerLine('add', Xo, 'verified', { sid: 's3', agent: 'auditor', note: 'other project evidence' }),
+    markerLine('add', Xo, 'outdated', { sid: 's3', agent: 'auditor', note: 'other project reason' }),
+  ]);
+  const on = await store.projectAnnotations([X, Xk]);
+  assert.deepEqual(on.states, [
+    presented(X, { warnings: ['outdated'], warningDetails: [{ marker: 'outdated', agent: 'lead', at: TS, holderCount: 1, note: 'entries reason' }], verified: [{ agent: 'lead', at: TS, note: 'entries evidence' }] }),
+    presented(Xk, { warnings: ['controversial'], warningDetails: [{ marker: 'controversial', agent: 'researcher', at: TS, holderCount: 1 }], verified: [{ agent: 'researcher', at: TS, note: 'knowledge evidence' }] }),
+  ]); // the other project's home was replayed as a catalog candidate and matched neither subject
+  assert.deepEqual(on.annotationCoverage.projects.map(row => row.projectKey), [store.projectKey, other.projectKey]);
+  const abroad = await store.projectAnnotations([Xo]);
+  assert.deepEqual([abroad.states[0].warnings, abroad.states[0].warningDetails, abroad.states[0].verified], [
+    ['outdated'], [{ marker: 'outdated', agent: 'auditor', at: TS, holderCount: 1, note: 'other project reason' }], [{ agent: 'auditor', at: TS, note: 'other project evidence' }],
+  ]);
+  // Knowledge off hides the knowledge identity alone: the entries identity keeps its provenance, and coverage stays physical.
+  const off = await store.projectAnnotations([X, Xk], { knowledgeLayer: false });
+  assert.deepEqual(off.annotationCoverage, on.annotationCoverage);
+  assert.deepEqual(off.states, [on.states[0], presented(Xk)]);
+});
+
+test('the raw append branch accepts a noted marker add: the note is re-redacted and must still fit the bound before any endpoint is resolved; the line serializes note before the stamps with override still last; a stamp, a capability or an unknown own key is refused before any I/O', async t => {
+  const { store, root } = await fixture(t);
+  const capability = Symbol('annotation override');
+  const privileged = await provisioned(root, 'annotations-store', capability);
+  const a = (await store.write({ title: 'a', body: 'a' }, context)).entry;
+  const S = endpoint(a);
+  const before = await snapshot(store);
+  // A raw note with a secret is wire-valid (trimmed, bounded, well-formed) and is redacted again on the way in.
+  const raw = await store.appendUsage(store.projectKey, { t: 'marker', op: 'add', source: S, marker: 'outdated', note: 'see password: hunter2' }, context);
+  assert.deepEqual(Object.keys(raw), ['t', 'op', 'source', 'marker', 'note', 'sid', 'agent', 'ts']); // t, op, source, marker, [note,] sid, agent, ts
+  assert.equal(raw.note, 'see password=[REDACTED]');
+  const verified = await store.appendUsage(store.projectKey, { t: 'marker', op: 'add', source: S, marker: 'verified', note: 'Against commit abc' }, { sessionID: 's2', agent: null });
+  assert.deepEqual([verified.marker, verified.note, verified.agent], ['verified', 'Against commit abc', null]);
+  // An override remove of verified through the authorized route: override is still the last key, and no remove carries a note.
+  const stamped = await privileged.annotate(marker(a.id, 'verified', { op: 'remove' }), context, { overrideCapability: capability });
+  assert.equal(stamped.override, true);
+  const lines = await seeded(store);
+  assert.deepEqual(lines.map(line => Object.keys(line)), [
+    ['t', 'op', 'source', 'marker', 'note', 'sid', 'agent', 'ts'],
+    ['t', 'op', 'source', 'marker', 'note', 'sid', 'agent', 'ts'],
+    ['t', 'op', 'source', 'marker', 'sid', 'agent', 'ts', 'override'],
+  ]);
+  assert.deepEqual([stamped.recorded, stamped.states[0].verified, stamped.states[0].warningDetails], [true, [], [{ marker: 'outdated', agent: 'lead', at: lines[0].ts, holderCount: 1, note: 'see password=[REDACTED]' }]]);
+  assert.deepEqual(await snapshot(store), before); // record bytes untouched by all three declarations
+  const log = await rawUsage(store);
+  const expanding = 'Bearer x '.repeat(28).trim(); // 251 units on the wire, past the bound once redacted
+  const ghost = { projectKey: S.projectKey, layer: 'entries', id: ID_C }; // well-formed, but no such record
+  // The note bound is enforced before endpoint I/O: an expanding note fails INVALID_NOTE on an unresolvable source ...
+  await assert.rejects(store.appendUsage(store.projectKey, { t: 'marker', op: 'add', source: ghost, marker: 'verified', note: expanding }, context), /^Error: INVALID_NOTE$/);
+  // ... while a legal note on the same ghost source does reach the lookup.
+  await assert.rejects(store.appendUsage(store.projectKey, { t: 'marker', op: 'add', source: ghost, marker: 'verified', note: 'fine' }, context), /^Error: ANNOTATION_SOURCE_UNRESOLVABLE$/);
+  // Stamps, a capability and unknown own keys are refused before the endpoint object is so much as inspected.
+  const watched = [];
+  const guard = value => new Proxy(value, {
+    get(target, key, receiver) { watched.push(`get ${String(key)}`); return Reflect.get(target, key, receiver); },
+    has(target, key) { watched.push(`has ${String(key)}`); return Reflect.has(target, key); },
+    ownKeys(target) { watched.push('ownKeys'); return Reflect.ownKeys(target); },
+    getOwnPropertyDescriptor(target, key) { watched.push(`descriptor ${String(key)}`); return Reflect.getOwnPropertyDescriptor(target, key); },
+  });
+  const event = { t: 'marker', op: 'add', source: guard(ghost), marker: 'verified', note: 'n' };
+  for (const refused of [
+    { ...event, sid: 'spoof' }, { ...event, agent: 'spoof' }, { ...event, ts: TS }, { ...event, override: true }, { ...event, overrideCapability: capability },
+    { ...event, kind: 'marker' }, hidden({ ...event, op: 'remove' }, 'note', 'n'),
+  ]) {
+    await assert.rejects(store.appendUsage(store.projectKey, refused, context), error => error.message === 'INVALID_ANNOTATION');
+  }
+  assert.deepEqual(watched, []); // neither endpoint object was read, tested or listed
+  // The same shape without the offending key passes validation and fails only at the lookup (a fourth argument is not forwarded).
+  await assert.rejects(privileged.appendUsage(store.projectKey, { ...event, marker: 'verified' }, context, true), /^Error: ANNOTATION_SOURCE_UNRESOLVABLE$/);
+  assert.equal(await rawUsage(store), log); // exactly the three accepted lines: not a byte more
+  assert.equal((await fs.readdir(store.projectDir)).includes('usage.lock'), false); // and no lock residue
+});
+
+test('a noted marker declaration is confirmed by its append alone: a late projection failure still returns recorded:true with the six default presentation fields, and the noted line is on disk', async t => {
+  const { store } = await fixture(t);
+  const a = (await store.write({ title: 'a', body: 'a' }, context)).entry;
+  const broken = t.mock.method(store, 'projectAnnotations', async () => { throw Error('REPLAY_FAILED'); });
+  const result = await store.annotate(marker(a.id, 'outdated', { note: 'why' }), context);
+  assert.deepEqual([result.recorded, result.states, result.annotationCoverage, Object.keys(result)], [true, [presented(endpoint(a))], SNAPSHOT_FAILED, ['recorded', 'source', 'states', 'annotationCoverage']]);
+  const [line] = await seeded(store); // exactly one line, carrying its note
+  assert.deepEqual([line.op, line.marker, line.note], ['add', 'outdated', 'why']);
+  broken.mock.restore();
+  assert.deepEqual((await store.projectAnnotations([endpoint(a)])).states[0].warningDetails, [{ marker: 'outdated', agent: 'lead', at: line.ts, holderCount: 1, note: 'why' }]);
 });
