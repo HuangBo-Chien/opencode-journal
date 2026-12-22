@@ -2,8 +2,8 @@
 
 Standalone OpenCode journal plugin for on-demand historical retrieval. No
 memory blocks, graph runner, automatic transcript capture, or model-based
-summary calls. Built for the locally verified OpenCode **1.18.31** legacy
-plugin-function API (`@opencode-ai/plugin`), not `@opencode/plugin` v2.
+summary calls. Supports OpenCode 2 via a V2 adapter and OpenCode 1.18.31
+through the legacy plugin entry.
 
 ## Install locally
 
@@ -13,8 +13,19 @@ npm ci
 npm test
 ```
 
-Add this entry to the existing **plugin** array (preserve other plugins) in
-`~/.config/opencode/opencode.jsonc`:
+OpenCode **2.6.6** (V2) loads the adapter directory. Add this object to the
+global `plugins` array in `~/.config/opencode/opencode.jsonc`:
+
+```json
+{
+  "package": "file:///D:/opencode-journal/src/v2",
+  "options": { "semanticSearch": true }
+}
+```
+
+Carry over any existing journal options when upgrading. The adapter uses the
+same data directory and worktree identity as the V1 entry. V1 hosts still
+register the legacy file entry in the `plugin` array:
 
 ```json
 [
