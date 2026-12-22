@@ -1,3 +1,6 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+
 // Architecture inspired by opencode-loop: lazy local inference, rebuildable
 // fingerprinted sidecars, bounded concurrency and a lexical failure path.
 export const MODEL = 'Xenova/paraphrase-multilingual-MiniLM-L12-v2';
@@ -38,8 +41,16 @@ export function createProvider() {
     async embed(text) {
       if (Date.now() < failureUntil) throw Error('EMBEDDING_COOLDOWN');
       try {
-        loading ??= import('@huggingface/transformers').then(({ pipeline }) =>
-          pipeline('feature-extraction', MODEL, { dtype: 'q8', revision: REVISION }));
+        loading ??= import('@huggingface/transformers').then(({ env, pipeline }) => {
+          // Use the pinned snapshot directly when it is complete. Pipeline discovery otherwise
+          // queries the remote model catalog even when the snapshot is already cached.
+          const snapshot = env.useFSCache && env.cacheDir ? join(env.cacheDir, MODEL, REVISION) : null;
+          const required = ['config.json', 'tokenizer.json', 'tokenizer_config.json', 'onnx/model_quantized.onnx'];
+          if (snapshot && required.every(file => existsSync(join(snapshot, file)))) {
+            return pipeline('feature-extraction', snapshot, { dtype: 'q8', local_files_only: true });
+          }
+          return pipeline('feature-extraction', MODEL, { dtype: 'q8', revision: REVISION });
+        });
         const extractor = await loading;
         let sum, count = 0;
         // Full coverage, including the tail of Chinese entries; no head-only truncation.
