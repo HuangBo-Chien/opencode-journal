@@ -29,10 +29,9 @@
   `node --test test/plugin-v2.test.mjs` runs both V2 adapter tests.
   Tests use temporary stores and fake/disabled embeddings; keep them independent
   of real journals and model downloads.
-- `npm run check` only syntax-checks `src/index.mjs`, `src/store.mjs`, and
-  `src/search.mjs`; it is not a lint/typecheck pass. For V2 adapter changes,
-  also run `node --check src/v2/index.js`; for embeddings changes, run
-  `node --check src/embeddings.mjs`.
+- `npm run check` syntax-checks all five source files: `src/index.mjs`,
+  `src/store.mjs`, `src/search.mjs`, `src/embeddings.mjs` and
+  `src/v2/index.js`. It is not a lint/typecheck pass.
 - `npm pack --dry-run` checks packaging. The `package.json` allowlist includes
   only `src/`, `README.md`, and `NOTICE.md` (plus npm's automatic metadata).
 - Integration checks are separate: `node scripts/smoke-semantic.mjs` uses the
