@@ -65,8 +65,8 @@ shown under [Install locally](#install-locally), merge the relevant fragment
 without discarding other options. Each list replaces the default; keep only
 the writers you trust. Restart OpenCode after editing.
 
-**oh-my-opencode-slim 3.0.10** (OpenCode 2.6.0 or later in the 2.x series)
-registers `orchestrator`. In V2, merge this into the `plugins` entry:
+**oh-my-opencode-slim 3.0.10** (Slim) registers `orchestrator` on OpenCode
+2.6.0 or later in the 2.x series. In V2, merge this into the `plugins` entry:
 
     { "options": { "writerAgents": ["lead", "build", "orchestrator"] } }
 
@@ -299,13 +299,21 @@ submit secrets. Artifact paths are stored as references and never auto-opened.
   bigrams. It works offline without a model.
 - In `hybrid` mode, query capitalization can affect semantic scores even
   when the lexical match is unchanged (see `journal_search` under "Tools").
-- Semantic mode lazily loads the pinned local multilingual model
-  `Xenova/paraphrase-multilingual-MiniLM-L12-v2`, q8. First use downloads model
-  files from Hugging Face; inference runs locally, not through an embedding API.
+- Semantic mode loads `Xenova/paraphrase-multilingual-MiniLM-L12-v2` (q8)
+  on the first embedding request. If Transformers has `env.useFSCache`
+  enabled and `env.cacheDir` set, the plugin looks for `config.json`,
+  `tokenizer.json`, `tokenizer_config.json` and `onnx/model_quantized.onnx`
+  under `env.cacheDir/MODEL/REVISION`. If all four paths exist, it loads
+  that pinned snapshot with `local_files_only: true`, without network access.
+  This check tests presence, not validity. Otherwise, the plugin requests the
+  model by ID and pinned revision, which may download files from Hugging Face.
+  Inference runs locally, not through an embedding API.
 - Token-aware chunks cover the full entry, including Chinese tail content;
   normalized mean vectors are stored in fingerprinted sidecars.
 - Model/inference/index-write failure returns `text-fallback` with `degraded`
-  true. The provider waits 60 seconds before retrying a failed initialization.
+  true. After a load or inference failure, embedding requests fail fast for
+  60 seconds before a later request can retry; a failed local snapshot load
+  does not trigger an immediate remote retry.
   Writes and startup never wait on embedding initialization.
 - Disk scans are capped at 100 projects, 2,000 directory entries and 8 MiB.
   `scan.truncated` discloses incomplete retrieval. Pagination is within the
@@ -356,10 +364,14 @@ submit secrets. Artifact paths are stored as references and never auto-opened.
   memory and reported by `journal_status`. New safe error codes:
   `INVALID_SOURCES`, `INVALID_SUPERSEDES`, `INVALID_LAYER_OPTION`,
   `JOURNAL_DISTILL_ROLE_DENIED`.
-- When enabled, the constant system NOTE gains two sentences: rate entries
-  that informed work via `journal_rate` (ratings never affect ranking), and
-  treat knowledge as derived and lossy, verified against its sources for
-  critical decisions. With `annotations` enabled it gains exactly one more,
+- `usageTracking` adds one sentence to the constant system NOTE: rate entries
+  that informed work via `journal_rate` (ratings never affect ranking).
+  `knowledgeLayer` adds two sentences. The first says knowledge is derived
+  and lossy: verify it against its sources for critical decisions. The second
+  limits `journal_distill` to agents in `distillerAgents` and directs agents
+  who receive `JOURNAL_DISTILL_ROLE_DENIED` to pass findings to the lead or
+  an authorized distiller instead of retrying.
+  With `annotations` enabled the NOTE gains exactly one more,
   quoted under "Annotations: warnings and links". Distillation is never
   automatic; promoting entries to knowledge is always an explicit
   `journal_distill` call.

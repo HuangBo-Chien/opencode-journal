@@ -66,8 +66,8 @@
 - `src/store.mjs` owns immutable Markdown records and cross-process usage-log
   locking; `src/search.mjs` owns bounded retrieval and supersession. Preserve
   separate entry/knowledge namespaces, explicit truncation/coverage reporting,
-  and ranking independent of usage statistics. See `docs/design-usage-knowledge.md`
-  for policy rationale; its "implementation pending" header is stale.
+  and ranking independent of usage statistics. See
+  `docs/design-usage-knowledge.md` for policy rationale.
 - Record publication uses temporary files plus hard links for atomic
   no-overwrite writes: test/store filesystems must support hard links. Vector
   sidecars are disposable; records are not. Usage append, rotation, and replay

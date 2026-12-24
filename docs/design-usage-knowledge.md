@@ -1,6 +1,7 @@
 # Usage tracking and knowledge layer, 2026-10-17
 
-Status: fully resolved; implementation pending. Extends `docs/design.md`
+Status: usage tracking, rating, stats and explicit `journal_distill` are
+implemented. Extends `docs/design.md`
 (2026-09-28 baseline). The original direction (decisions 1–4) and the
 follow-up policy decisions (5–11) are all owner-approved on 2026-10-17,
 amended the same day after a failure-mode review (event ordering,
@@ -252,10 +253,14 @@ New error codes join the safe list: `INVALID_SOURCES`,
 
 ## System note addition
 
-Two sentences appended to the constant NOTE (still constant-size regardless
-of data): after an entry informs work, rate it via `journal_rate`; ratings
-never affect ranking; knowledge (`layer=knowledge`) is derived and lossy —
-verify against its sources for critical decisions.
+The NOTE is constant for a given configuration, independent of journal data.
+`usageTracking` adds one sentence: after an entry informs work, rate it via
+`journal_rate`; ratings never affect ranking. `knowledgeLayer` independently
+adds two sentences. The first says knowledge (`layer=knowledge`) is derived
+and lossy — verify it against its sources for critical decisions. The second
+says only agents in `distillerAgents` may use `journal_distill`; on
+`JOURNAL_DISTILL_ROLE_DENIED`, pass findings to the lead or an authorized
+distiller instead of retrying.
 
 ## Implementation notes
 
@@ -271,11 +276,12 @@ verify against its sources for critical decisions.
   sidecars in `knowledge-index/`. Recording uses each result's project and
   layer. Supersession is resolved independently of candidate filtering;
   truncation or corrupt skips downgrade hit status to `unknown`.
-- `index.mjs`: `options()` allowlist grows by `usageTracking`,
+- `index.mjs`: the `options()` allowlist includes `usageTracking` and
   `knowledgeLayer` (both default `true`) and `distillerAgents` (default
-  `['lead']`, same shape/validation as `writerAgents`). Forward host tool
-  context to the hit-recording path; the current search adapter forwards
-  only arguments and therefore cannot yet record host session identity.
+  `['lead']`, same shape/validation as `writerAgents`). `journal_search`
+  forwards host context to `search.search(args, ctx)`, which passes it to
+  `store.appendUsage` for hits. The store records `sessionID` as `sid` and
+  `agent` as `agent` when the respective values are strings.
   Disabled features omit their tools and NOTE sentences rather than
   registering error-returning tools (decision 8).
 
