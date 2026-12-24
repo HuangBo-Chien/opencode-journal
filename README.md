@@ -63,6 +63,13 @@ files remain; the plugin never deletes them automatically.
   after/before (ISO timestamps, inclusive), limit (1–50, default 5), offset,
   layer (`entries` default or `knowledge`; the layers are never mixed). Without
   query, list newest entries.
+  Free-text lexical matching ignores letter case: it normalizes the query
+  and each record's stored title and body to Unicode NFKC, then lowercases
+  both sides. Queries that are identical after these steps return the same
+  hits in the same order with the same scores in `text-fallback` mode.
+  In `hybrid` mode, the semantic model receives the same query with its
+  original capitalization, so changing case can affect scores, ranking and
+  even which records appear.
   Results contain short snippets, projectKey, layer and ID; full bodies require
   read. Knowledge hits carry `activeStatus` (`active`, `superseded` or
   `unknown`) and the response reports `supersessionComplete`; superseded
@@ -236,6 +243,8 @@ submit secrets. Artifact paths are stored as references and never auto-opened.
 
 - Lexical fallback supports normalized words, exact phrases and Chinese/CJK
   bigrams. It works offline without a model.
+- In `hybrid` mode, query capitalization can affect semantic scores even
+  when the lexical match is unchanged (see `journal_search` under "Tools").
 - Semantic mode lazily loads the pinned local multilingual model
   `Xenova/paraphrase-multilingual-MiniLM-L12-v2`, q8. First use downloads model
   files from Hugging Face; inference runs locally, not through an embedding API.
