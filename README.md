@@ -49,6 +49,44 @@ plugin does not rewrite agent permissions.
 Disable/uninstall: remove this plugin-array entry and restart. Historical
 files remain; the plugin never deletes them automatically.
 
+## Third-party orchestrator plugins
+
+The journal checks names, not primary or subagent mode. An agent can write
+only if OpenCode lets it call `journal_write` and its host-reported name
+matches a `writerAgents` entry exactly (see [Options](#options)).
+`journal_distill` checks `distillerAgents` separately.
+
+Check OpenCode's agent list for the registered name. It may differ from
+the other plugin's configuration key.
+
+These examples are based on source review on 2026-12-24, not live tests
+of the plugins together. Other versions may differ. In the journal entry
+shown under [Install locally](#install-locally), merge the relevant fragment
+without discarding other options. Each list replaces the default; keep only
+the writers you trust. Restart OpenCode after editing.
+
+**oh-my-opencode-slim 3.0.10** (OpenCode 2.6.0 or later in the 2.x series)
+registers `orchestrator`. In V2, merge this into the `plugins` entry:
+
+    { "options": { "writerAgents": ["lead", "build", "orchestrator"] } }
+
+**oh-my-openagent 5.1.189** (npm: `oh-my-opencode`) registers agents on
+OpenCode 1, not 2. The key `sisyphus` maps to `Sisyphus - ultraworker`
+by default. If you changed `displayName`, use that name instead. In V1,
+merge this into the second element of the journal's `plugin` array entry:
+
+    { "writerAgents": ["lead", "Sisyphus - ultraworker"] }
+
+With Sisyphus enabled, `build` becomes a hidden subagent. The journal
+still lists `build` by default, so the V1 example omits it deliberately.
+
+Agents with a tool allowlist need explicit grants for `journal_search`
+and `journal_read`. For Slim's `observer`, `council` and `councillor`,
+use OpenCode's native permissions, not Slim's configuration.
+
+To encourage proactive searches, tell the orchestrator when to search in
+Slim's `orchestrator_append.md` or oh-my-openagent's `prompt_append`.
+
 ## Tools
 
 - `journal_write`: title, body, optional tags/files/artifacts and idempotencyKey.
