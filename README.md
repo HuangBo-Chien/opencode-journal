@@ -141,8 +141,24 @@ Example write:
 }
 ```
 
-Record important confirmed decisions, failed approaches, discoveries, completed
-work and useful blockers. Lead integrates worker reports before recording.
+**When to use the journal**
+
+- Search with `journal_search` before starting work on existing code or
+  config in a project with history. Search when a failure, regression or
+  unexpected test result appears, before choosing between approaches or
+  retrying a failed one, and when asked why a decision was made.
+- Start with a few current-project hits to keep context costs low. Read only
+  relevant entries. Skip search for self-contained tasks or projects known
+  to have no history.
+- Record important confirmed decisions, failed approaches, discoveries,
+  completed work and useful blockers. Working alone, write your own concise
+  entry with `journal_write`. In a team, workers send findings to the lead,
+  who integrates them before writing. Say what was and was not verified.
+- Only agents in `writerAgents` may write. When the knowledge layer is on,
+  only agents in `distillerAgents` may use `journal_distill`. On
+  `JOURNAL_WRITE_ROLE_DENIED` or `JOURNAL_DISTILL_ROLE_DENIED`, pass findings
+  to the lead or an agent authorized for that tool instead of retrying.
+
 History is **non-authoritative**: re-check source/tests before relying on it.
 Correct an old record by appending a new entry referencing its ID. To flag a
 record as outdated, contradictory or disputed, to attest it as `verified` (as

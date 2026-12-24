@@ -423,6 +423,8 @@ test('both switches off: body-only NOTE, double-null disabled status, exactly th
   assert.ok(!out.system[0].includes('journal_rate'));
   assert.ok(!out.system[0].includes('journal_annotate'));
   assert.ok(!out.system[0].includes('layer=knowledge'));
+  assert.doesNotMatch(out.system[0], /journal_distill|distillerAgents|JOURNAL_DISTILL_ROLE_DENIED/);
+  assert.ok(out.system[0].includes('Only agents in writerAgents may use journal_write.'));
   const status = await call(plugin, 'journal_status');
   assert.deepEqual({
     usageTracking: status.usageTracking, usageEvents: status.usageEvents, usageCoverage: status.usageCoverage,
@@ -468,6 +470,54 @@ test('NOTE composes from the enabled feature set with constant bytes', async t =
   const baseline = Buffer.from(await noteOf({}));
   const baselineText = baseline.toString();
   assert.ok(!baselineText.includes('journal_annotate'));
+  assert.ok(Buffer.from(out.system[0]).equals(Buffer.from(again.system[0])));
+  const guidance = baselineText.replace(/\s+/g, ' ');
+  for (const sentence of [
+    'Use journal_search before starting work on existing code or config in a project with history.',
+    'Search when a failure, regression or unexpected test result appears, before choosing between approaches or retrying a failed one, and when the user asks why something works this way.',
+    'Start with a few hits in the current project to keep context costs low.',
+    'Skip search for self-contained tasks or projects known to have no history.',
+    'Read only relevant entries; re-check source and tests.',
+    'Working alone? Use journal_write when you make a decision, discover something useful, finish the task or hit a blocker.',
+    'Leads write after integrating worker artifacts.',
+    'Workers return findings to the lead instead of writing duplicate entries.',
+    'Keep records concise: state what was verified and what remains unverified.',
+    'Omit secrets and tool-by-tool transcripts.',
+    'Only agents in writerAgents may use journal_write.',
+    'On JOURNAL_WRITE_ROLE_DENIED, pass findings to the lead or an authorized writer instead of retrying.',
+  ]) assert.ok(guidance.includes(sentence), sentence);
+  assert.doesNotMatch(guidance, /Search only when/);
+  const distill = 'Only agents in distillerAgents may use journal_distill; on JOURNAL_DISTILL_ROLE_DENIED, pass findings to the lead or an authorized distiller instead of retrying.';
+  const knowledge = 'knowledge (layer=knowledge) is derived and lossy — verify against its sources for critical decisions.';
+  const rating = 'After an entry informs work, rate it via journal_rate; ratings never affect ranking.';
+  const bodyOnly = await noteOf({ usageTracking: false, knowledgeLayer: false, annotations: false });
+  assert.doesNotMatch(bodyOnly, /journal_rate|journal_annotate|layer=knowledge|journal_distill|distillerAgents|JOURNAL_DISTILL_ROLE_DENIED/);
+  for (const usageTracking of [false, true]) {
+    for (const knowledgeLayer of [false, true]) {
+      for (const annotations of [false, true]) {
+        const flags = { usageTracking, knowledgeLayer, annotations };
+        const suffix = [usageTracking && rating, knowledgeLayer && knowledge, knowledgeLayer && distill, annotations && SENTENCE]
+          .filter(Boolean).map(text => ` ${text}`).join('');
+        const expected = bodyOnly.replace('\n</journal_instructions>', `${suffix}\n</journal_instructions>`);
+        const rendered = await noteOf(flags);
+        assert.equal(rendered, expected, JSON.stringify(flags));
+        if (!knowledgeLayer) assert.doesNotMatch(rendered, /journal_distill|distillerAgents|JOURNAL_DISTILL_ROLE_DENIED/);
+      }
+    }
+  }
+  assert.ok(Buffer.from(await noteOf({ usageTracking: true, knowledgeLayer: true, annotations: false })).equals(baseline));
+  const { journal_search, journal_write } = enabled.plugin.tool;
+  assert.ok(journal_search.description.startsWith('Use when starting work on existing code or config, investigating a failure, choosing an approach or checking why a decision was made.'));
+  assert.ok(journal_search.description.includes('layer=knowledge'));
+  assert.ok(journal_write.description.startsWith('Use when you have a decision, discovery, result or blocker worth recording.'));
+  assert.ok(journal_write.description.includes('Only agents in writerAgents may write;'));
+  assert.doesNotMatch(journal_write.description, /Lead\/build/i);
+  for (const writerAgents of [[], ['custom-writer']]) {
+    const options = { writerAgents, distillerAgents: ['custom-distiller'] };
+    const { plugin } = await fixture(t, options);
+    assert.equal(plugin.tool.journal_write.description, journal_write.description);
+    assert.ok(Buffer.from(await noteOf(options)).equals(baseline));
+  }
   assert.ok(Buffer.from(await noteOf({ annotations: false })).equals(baseline));
   assert.ok(Buffer.from(await noteOf({ annotations: undefined })).equals(baseline));
   assert.ok(Buffer.from(await noteOf({ annotations: false, usageTracking: false })).equals(Buffer.from(withoutUsage.system[0])));
