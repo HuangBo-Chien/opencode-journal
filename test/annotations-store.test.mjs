@@ -81,6 +81,11 @@ async function symlinkOrSkip(t, target, path, type, what) {
   }
 }
 
+// Removing a directory junction is platform-specific: POSIX rmdir on a symlink fails with
+// ENOTDIR, so the link is unlinked; Windows keeps upstream's rmdir - a junction there is a
+// directory reparse point removed by rmdir. Either form removes only the link, never the target.
+const removeLink = path => (process.platform === 'win32' ? fs.rmdir(path) : fs.unlink(path));
+
 // ---- Step 1: validation and append ----
 
 test('vocabulary exports are frozen in the contract order; markers are the warnings plus verified', () => {
@@ -769,7 +774,7 @@ test('unsafe and noncanonical log candidates are skipped files that are never fo
   assert.equal((await store.annotationStatus()).annotationCoverage.complete, false); // the unsafe files remain an omission
   await fs.rm(usagePath(store, 'usage.01.jsonl')); await fs.rm(usagePath(store, 'usage.0.jsonl'));
   await fs.rm(usagePath(store, 'usage.99999999999999999999.jsonl')); await fs.rmdir(usagePath(store, 'usage.3.jsonl'));
-  await fs.rmdir(usagePath(store, 'usage.4.jsonl'));
+  await removeLink(usagePath(store, 'usage.4.jsonl'));
   assert.deepEqual(await store.annotationStatus(), { annotationEvents: 2, annotationCoverage: projectCoverage([row(key, 2, { filesConsidered: 3 })], true) });
   assert.deepEqual(await fs.readdir(elsewhere), ['usage.4.jsonl']); // the junction target was never touched
 });
@@ -839,7 +844,7 @@ test('a symlinked project home or projects root (junctions) is an unavailable re
   assert.deepEqual(projected.states, [presented(endpoint(a))]);
   assert.deepEqual(projected.annotationCoverage, storeCoverage([UNAVAILABLE(key)], { complete: false }));
   await assert.rejects(store.annotate(marker(a.id, 'outdated'), context), /^Error: ANNOTATION_SOURCE_UNRESOLVABLE$/);
-  await fs.rmdir(home); // removes the junction only
+  await removeLink(home); // removes the junction only
   assert.equal((await fs.readdir(realHome)).length, 2); // entries/ and usage.jsonl survived
   await fs.rename(realHome, home);
   // The projects root itself as a junction: the catalog listing is refused and the priority replay is unavailable.
@@ -849,7 +854,7 @@ test('a symlinked project home or projects root (junctions) is an unavailable re
   assert.deepEqual(await store.annotationStatus(), { annotationEvents: null, annotationCoverage: projectCoverage([UNAVAILABLE(key)], false) });
   const rooted = await store.projectAnnotations([endpoint(a)]);
   assert.deepEqual(rooted.annotationCoverage, storeCoverage([UNAVAILABLE(key)], { complete: false, listingFailed: true }));
-  await fs.rmdir(projects);
+  await removeLink(projects);
   await fs.rename(realRoot, projects);
 });
 
@@ -894,7 +899,7 @@ test('valid-key symlink and non-directory entries are catalog candidates: ordere
     [row(store.projectKey, 1), UNAVAILABLE(linkKey), ...Array.from('234567', c => EMPTY_PROJECT(c.repeat(64)))],
     { complete: false, projectLimitReached: true }, // home '8' was bumped by the junction
   ));
-  await fs.rmdir(join(projects, linkKey)); // removes the junction only
+  await removeLink(join(projects, linkKey)); // removes the junction only
   assert.deepEqual(await fs.readdir(decoy), ['usage.jsonl']);
   assert.deepEqual((await store.projectAnnotations([endpoint(a)])).annotationCoverage, storeCoverage([row(store.projectKey, 1), ...Array.from('2345678', c => EMPTY_PROJECT(c.repeat(64)))]));
 });
