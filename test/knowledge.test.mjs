@@ -15,6 +15,22 @@ const knowledgeDir = store => join(store.projectDir, 'knowledge');
 // A failed distill may leave no knowledge directory at all; ENOENT reads as an empty listing.
 const listed = async store => readdir(knowledgeDir(store)).catch(e => { if (e.code !== 'ENOENT') throw e; return []; });
 const writeEntry = (store, title) => store.write({ title, body: `raw ${title}` }, context);
+// Frontmatter helpers: read a record's parsed frontmatter, or rewrite it with the body untouched.
+async function readMeta(path) {
+  const raw = await readFile(path, 'utf8');
+  return JSON.parse(raw.slice(4, raw.indexOf('\n---\n', 4)));
+}
+async function rewriteMeta(path, patch) {
+  const raw = await readFile(path, 'utf8');
+  const end = raw.indexOf('\n---\n', 4);
+  await writeFile(path, `---\n${JSON.stringify(patch(JSON.parse(raw.slice(4, end))), null, 2)}\n---\n${raw.slice(end + 5)}`);
+}
+// The canonical ordered payload behind the knowledge digest (title, body, tags, files, kind,
+// sources, supersedes, projectKey, sessionId, agent), restated independently of the store.
+const digestOf = (kind, f) => hash(JSON.stringify({
+  title: f.title, body: f.body, tags: f.tags, files: f.files, kind,
+  sources: f.sources, supersedes: f.supersedes, projectKey: f.projectKey, sessionId: f.sessionId, agent: f.agent,
+}));
 
 test('distill stores sorted, deduplicated references in the knowledge namespace', async t => {
   const { store } = await fixture(t);
@@ -272,4 +288,152 @@ test('sidecar namespaces are separate per layer', async t => {
   assert.equal((await store.readIndex(store.projectKey, id, 'knowledge')).v, 'knowledge');
   assert.equal(await store.readIndex(store.projectKey, 'b'.repeat(64), 'knowledge'), null);
   await assert.rejects(store.writeIndex(store.projectKey, id, {}, 'wiki'), /INVALID_LAYER/);
+});
+
+test('knowledge kind validates input and stored provenance', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 's');
+  const base = { title: 'k', body: 'b', sources: [source.entry.id] };
+  // Malformed input kinds are refused before any I/O: nothing is published, not even a directory.
+  // Null, a differently cased or padded string, a non-string and an array are all outside the exact enum.
+  for (const kind of [null, '', 'Distilled', 'Owner-Declared', 'owner-declared ', 'owner', 0, 1, true, ['owner-declared'], { kind: 'owner-declared' }]) {
+    await assert.rejects(store.distill({ ...base, kind }, context), { message: 'INVALID_KIND' });
+    assert.deepEqual(await listed(store), []);
+  }
+  // Omitted and undefined mean distilled; both kinds persist explicitly and round-trip through
+  // distill, readKnowledge and the knowledge scan, which keeps its bounded shape. Kind is
+  // provenance only: tags never decide it (an owner-declared-tagged record declared distilled stays distilled).
+  const saved = {
+    omitted: [await store.distill(base, context), 'distilled'],
+    undefined: [await store.distill({ ...base, kind: undefined }, context), 'distilled'],
+    declared: [await store.distill({ ...base, kind: 'owner-declared', tags: ['owner-declared', 'rule'] }, context), 'owner-declared'],
+    explicit: [await store.distill({ ...base, kind: 'distilled', tags: ['owner-declared', 'rule'] }, context), 'distilled'],
+  };
+  const byId = new Map();
+  for (const [label, [{ knowledge, path }, kind]] of Object.entries(saved)) {
+    assert.equal(knowledge.kind, kind, label);
+    assert.equal((await readMeta(path)).kind, kind, `${label}: persisted explicitly`);
+    assert.equal((await store.readKnowledge(knowledge.id)).kind, kind, label);
+    byId.set(knowledge.id, kind);
+  }
+  const scan = await store.scan({ layer: 'knowledge' });
+  assert.deepEqual(Object.keys(scan).sort(), ['bytes', 'corrupt', 'entries', 'inspected', 'truncated']); // scan shape unchanged
+  assert.deepEqual(new Map(scan.entries.map(record => [record.id, record.kind])), byId); // scan records are normalized too
+  // A record written before kind existed (no stored key) reads as distilled even when tagged
+  // owner-declared: provenance is never inferred from tags. Unrelated frontmatter survives
+  // alongside the normalized kind, on legacy and new records alike; nothing is rewritten.
+  await rewriteMeta(saved.declared[0].path, ({ kind, ...meta }) => ({ ...meta, x_future: { extension: true } }));
+  const legacy = await store.readKnowledge(saved.declared[0].knowledge.id);
+  assert.equal(legacy.kind, 'distilled');
+  assert.deepEqual([legacy.tags, legacy.x_future], [['owner-declared', 'rule'], { extension: true }]);
+  await rewriteMeta(saved.omitted[0].path, meta => ({ ...meta, x_future: 'kept' }));
+  const extended = await store.readKnowledge(saved.omitted[0].knowledge.id);
+  assert.deepEqual([extended.kind, extended.x_future], ['distilled', 'kept']);
+  assert.equal((await store.scan({ layer: 'knowledge' })).entries.find(r => r.id === saved.declared[0].knowledge.id).kind, 'distilled');
+  assert.equal('kind' in (await readMeta(saved.declared[0].path)), false); // the reader defaults; it never writes
+  // A stored kind outside the enum is corruption everywhere a knowledge record is read: the read
+  // itself, the scan (counted and skipped), reference resolution and rating.
+  const { path, knowledge } = saved.declared[0];
+  for (const kind of ['bogus', 'Distilled', 'owner-declared ', '', null, 1, ['owner-declared']]) {
+    await rewriteMeta(path, meta => ({ ...meta, kind }));
+    await assert.rejects(store.readKnowledge(knowledge.id), { message: 'CORRUPT_ENTRY' });
+  }
+  const damaged = await store.scan({ layer: 'knowledge' });
+  assert.deepEqual([damaged.entries.length, damaged.corrupt], [3, 1]);
+  assert.equal(damaged.entries.some(r => r.id === knowledge.id), false);
+  await assert.rejects(store.distill({ ...base, supersedes: [knowledge.id] }, context), { message: 'INVALID_SUPERSEDES' });
+  await assert.rejects(store.rate(store.projectKey, knowledge.id, 'knowledge', 3, context), { message: 'CORRUPT_ENTRY' });
+  // Restoring a valid kind makes the same record readable and resolvable again.
+  await rewriteMeta(path, meta => ({ ...meta, kind: 'owner-declared' }));
+  assert.equal((await store.readKnowledge(knowledge.id)).kind, 'owner-declared');
+  assert.equal((await store.distill({ ...base, supersedes: [knowledge.id] }, context)).knowledge.supersedes[0], knowledge.id);
+  assert.equal((await store.scan({ layer: 'knowledge' })).corrupt, 0);
+});
+
+test('legacy knowledge retries as distilled and changing only kind conflicts', async t => {
+  const { store } = await fixture(t);
+  const source = await writeEntry(store, 's');
+  const oldContext = { agent: 'lead', sessionID: 'session-old' };
+  const input = {
+    title: 'legacy knowledge', body: 'distilled fact', tags: ['owner-declared', 'rule'], files: ['a.md'],
+    sources: [source.entry.id], idempotencyKey: 'legacy-k',
+  };
+  const fields = {
+    title: input.title, body: input.body, tags: input.tags, files: input.files, sources: input.sources, supersedes: [],
+    projectKey: store.projectKey, sessionId: oldContext.sessionID, agent: oldContext.agent,
+  };
+  // The PRE-change digest covered everything but kind, so it differs from the kind-aware digest.
+  const oldDigest = hash(JSON.stringify({
+    title: fields.title, body: fields.body, tags: fields.tags, files: fields.files,
+    sources: fields.sources, supersedes: fields.supersedes, projectKey: fields.projectKey, sessionId: fields.sessionId, agent: fields.agent,
+  }));
+  assert.notEqual(oldDigest, digestOf('distilled', fields));
+  const id = hash(JSON.stringify([store.projectKey, oldContext.sessionID, input.idempotencyKey]));
+  // Handcrafted pre-change v1 file in the pre-change frontmatter order: no kind key, the old
+  // digest, an unknown frontmatter extension (which must survive the retry and never affect the
+  // comparison), and tags that would mislead any tag-based inference.
+  const meta = {
+    version: 1, id, createdAt: '2026-10-17T00:00:00.000Z',
+    title: fields.title, tags: fields.tags, files: fields.files, sources: fields.sources, supersedes: fields.supersedes,
+    projectKey: fields.projectKey, sessionId: fields.sessionId, agent: fields.agent, contentDigest: oldDigest,
+    x_future: 'extension',
+  };
+  const path = join(knowledgeDir(store), `${id}.md`);
+  await mkdir(knowledgeDir(store), { recursive: true });
+  const bytes = `---\n${JSON.stringify(meta, null, 2)}\n---\n${input.body}`;
+  await writeFile(path, bytes);
+  // Retries as omitted, undefined or explicit distilled reuse the legacy record unchanged: the
+  // comparison rebuilds from the normalized fields read back (absent kind → distilled), never
+  // from the stored digest, so the file keeps its exact bytes, old digest and extension.
+  for (const patch of [{}, { kind: undefined }, { kind: 'distilled' }]) {
+    const retry = await store.distill({ ...input, ...patch }, oldContext);
+    assert.equal(retry.created, false);
+    assert.equal(retry.knowledge.id, id);
+    assert.equal(retry.knowledge.kind, 'distilled'); // normalized on read
+    assert.deepEqual([retry.knowledge.contentDigest, retry.knowledge.x_future, retry.knowledge.tags], [meta.contentDigest, 'extension', input.tags]);
+    assert.equal(await readFile(path, 'utf8'), bytes);
+  }
+  // Changing only the kind conflicts: legacy (read as distilled) → owner-declared publishes nothing.
+  await assert.rejects(store.distill({ ...input, kind: 'owner-declared' }, oldContext), { message: 'IDEMPOTENCY_CONFLICT' });
+  assert.equal(await readFile(path, 'utf8'), bytes);
+  assert.deepEqual(await listed(store), [`${id}.md`]);
+  // Both directions on new records. The on-disk digest is the canonical kind-aware payload.
+  const two = await writeEntry(store, 'two');
+  const rule = {
+    title: 'rule', body: 'quote the user', tags: ['owner-declared', 'rule'], kind: 'owner-declared',
+    sources: [source.entry.id, two.entry.id], idempotencyKey: 'rule-1',
+  };
+  const declared = await store.distill(rule, context);
+  const declaredFields = { ...fields, title: rule.title, body: rule.body, tags: rule.tags, files: [], sources: [...rule.sources].sort(), sessionId: context.sessionID, agent: context.agent };
+  const declaredDigest = digestOf('owner-declared', declaredFields);
+  assert.equal((await readMeta(declared.path)).contentDigest, declaredDigest);
+  assert.notEqual(declaredDigest, digestOf('distilled', declaredFields)); // the digest is kind-sensitive
+  assert.deepEqual([declared.knowledge.kind, (await store.readKnowledge(declared.knowledge.id)).kind], ['owner-declared', 'owner-declared']);
+  const declaredBytes = await readFile(declared.path, 'utf8');
+  const { kind: _kind, ...ruleBase } = rule; // the same content with the kind argument removed
+  for (const patch of [{}, { kind: undefined }, { kind: 'distilled' }]) {
+    await assert.rejects(store.distill({ ...ruleBase, ...patch }, context), { message: 'IDEMPOTENCY_CONFLICT' });
+  }
+  assert.equal(await readFile(declared.path, 'utf8'), declaredBytes);
+  // The exact retry with normalized references (reordered, duplicated) reuses the record; changed
+  // references still conflict.
+  const retry = await store.distill({ ...rule, sources: [two.entry.id, source.entry.id, source.entry.id] }, context);
+  assert.deepEqual([retry.created, retry.knowledge.id, retry.knowledge.kind], [false, declared.knowledge.id, 'owner-declared']);
+  await assert.rejects(store.distill({ ...rule, sources: [source.entry.id] }, context), { message: 'IDEMPOTENCY_CONFLICT' });
+  await assert.rejects(store.distill({ ...rule, supersedes: [id] }, context), { message: 'IDEMPOTENCY_CONFLICT' });
+  // The stored digest never decides the comparison: a tampered one changes neither outcome.
+  await rewriteMeta(declared.path, m => ({ ...m, contentDigest: 'f'.repeat(64) }));
+  assert.equal((await store.distill(rule, context)).created, false);
+  await assert.rejects(store.distill({ ...rule, kind: 'distilled' }, context), { message: 'IDEMPOTENCY_CONFLICT' });
+  // Explicit distilled → owner-declared conflicts; omitted, undefined and distilled all retry.
+  const inference = { ...rule, title: 'inference', kind: 'distilled', idempotencyKey: 'rule-2' };
+  const distilled = await store.distill(inference, context);
+  assert.equal((await readMeta(distilled.path)).contentDigest, digestOf('distilled', { ...declaredFields, title: 'inference' }));
+  await assert.rejects(store.distill({ ...inference, kind: 'owner-declared' }, context), { message: 'IDEMPOTENCY_CONFLICT' });
+  for (const patch of [{}, { kind: undefined }, { kind: 'distilled' }]) {
+    const same = await store.distill({ ...ruleBase, title: 'inference', idempotencyKey: 'rule-2', ...patch }, context);
+    assert.deepEqual([same.created, same.knowledge.id, same.knowledge.kind], [false, distilled.knowledge.id, 'distilled']);
+  }
+  // Only the handcrafted record and the two new records exist: every conflict published nothing.
+  assert.deepEqual((await listed(store)).sort(), [id, declared.knowledge.id, distilled.knowledge.id].map(k => `${k}.md`).sort());
 });

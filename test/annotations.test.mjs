@@ -96,6 +96,9 @@ const strip = result => omit({ ...result, hits: result.hits.map(hit => omit(hit,
 // The ordered subsequence of overlay and hit-write calls of a fake-store ledger: the observable
 // annotation batch → rating replay → hit appends order, with scans and sidecar work removed.
 const staged = names => names.filter(name => ['projectAnnotations', 'usageSummary', 'appendUsage'].includes(name));
+// The ledger with each scan named by its scope and layer ("scan project knowledge"), every other
+// call by its name: the default search's routing is entries, then knowledge.
+const routed = calls => calls.map(c => c[0] === 'scan' ? `scan ${c[1]} ${c[2]}` : c[0]);
 const hitKeys = ['id', 'projectKey', 'layer', 'title', 'createdAt', 'tags', 'files', 'score', 'snippet']; // the overlay-free hit, in order
 
 test('fake store: overlay joins after slicing — subjects are the page in order, one batch, identities only, knowledgeLayer threaded', async () => {
@@ -124,7 +127,7 @@ test('fake store: overlay joins after slicing — subjects are the page in order
     assert.deepEqual(Object.keys(hit), [...hitKeys, ...ANNOTATION_FIELDS]); // the six fields, in contract order, after the hit
     for (const key of RATING_FIELDS) assert.equal(key in hit, false, key); // coverage is never per hit; usage tracking is off, so no rating
   }
-  assert.deepEqual(Object.keys(found), ['mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'annotationCoverage']);
+  assert.deepEqual(Object.keys(found), ['mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'supersessionComplete', 'annotationCoverage']);
   for (const key of RATING_FIELDS) assert.equal(key in found, false, key); // a closed rating gate shows nothing and replays nothing
   assert.equal(store.calls.some(c => c[0] === 'usageSummary'), false);
   assert.equal(found.annotationCoverage.complete, true);
@@ -145,7 +148,8 @@ test('fake store: no projection call for an empty or disabled page; the empty pa
     for (const key of [...OVERLAY_KEYS, ...RATING_FIELDS]) assert.equal(key in found.hits[0], false, key);
     for (const key of [...RATING_FIELDS, 'annotationCoverage']) assert.equal(key in found, false, key);
     assert.deepEqual(Object.keys(found.hits[0]), hitKeys);
-    assert.deepEqual(store.calls.map(c => c[0]), ['scan']); // no projection, no rating replay, no append, no sidecar I/O
+    // The default search scans entries, then knowledge (an empty knowledge layer is still a scan): no projection, no rating replay, no append, no sidecar I/O.
+    assert.deepEqual(routed(store.calls), ['scan project entries', 'scan project knowledge']);
   }
   // Annotations on with usage tracking off: the six fields and their coverage are shown, no rating key is,
   // and no usage is replayed for ratings.
@@ -154,7 +158,7 @@ test('fake store: no projection call for an empty or disabled page; the empty pa
     const found = await createSearch({ store, semanticSearch: false, usageTracking: false, annotations: true }).search({ query: 'alpha' });
     assert.deepEqual(Object.keys(found.hits[0]), [...hitKeys, ...ANNOTATION_FIELDS]);
     for (const key of RATING_FIELDS) assert.equal(key in found, false, key);
-    assert.deepEqual(store.calls.map(c => c[0]), ['scan', 'projectAnnotations']);
+    assert.deepEqual(routed(store.calls), ['scan project entries', 'scan project knowledge', 'projectAnnotations']);
   }
   // Empty pages (no match, offset beyond the end, an empty project, the knowledge layer, knowledge
   // off, usage tracking on) make no store call beyond the scan and still report the vacuous
@@ -176,13 +180,18 @@ test('fake store: no projection call for an empty or disabled page; the empty pa
     assert.equal('annotationCoverage' in found, true, label);
     assert.deepEqual(Object.keys(found.annotationCoverage), COVERAGE_KEYS, label);
     assert.deepEqual(found.annotationCoverage, VACUOUS_COVERAGE, label);
-    assert.deepEqual([...new Set(store.calls.map(c => c[0]))], ['scan'], label); // the scan only: no projection, no append, no sidecar I/O
+    // Only scans — no projection, no append, no sidecar I/O — routed by mode: explicit knowledge and
+    // the disabled default are one scan; the enabled default scans entries, then knowledge.
+    const expectedScans = args.layer === 'knowledge' ? ['scan project knowledge'] : options.knowledgeLayer === false ? ['scan project entries'] : ['scan project entries', 'scan project knowledge'];
+    assert.deepEqual(routed(store.calls), expectedScans, label);
     // The rating coverage of an empty enabled page: present exactly when both gates are on — fresh and
     // empty, built directly with no replay. A closed gate shows no rating key at all.
     if (options.usageTracking === true) {
-      assert.deepEqual(Object.keys(found), ['mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'annotationCoverage', 'ratingCoverage'], label);
+      assert.deepEqual(Object.keys(found), ['mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'supersessionComplete', 'annotationCoverage', 'ratingCoverage'], label);
       assert.deepEqual(found.ratingCoverage, { projects: [] }, label);
     } else for (const key of RATING_FIELDS) assert.equal(key in found, false, key);
+    // Completeness is reported whenever knowledge was scanned — even on an empty page — and never for an entries-only search.
+    assert.equal('supersessionComplete' in found, args.layer !== 'entries' && options.knowledgeLayer !== false, label);
   }
   // A fresh object per response: no shared identity, and a caller's mutation never leaks into the next response.
   const search = createSearch({ store: fakeStore({ entries }), semanticSearch: false, usageTracking: false, annotations: true });
@@ -260,7 +269,7 @@ test('fake store: a failed or partial projection never hides hits, degrades sema
   // An annotation failure is not a rating failure: the legacy replay still ran, on its own, after the failed batch.
   assert.deepEqual(staged(store.calls.map(c => c[0])), ['projectAnnotations', 'usageSummary', 'appendUsage', 'appendUsage', 'appendUsage', 'appendUsage']);
   assert.deepEqual(found.ratingCoverage, { projects: [OBSERVED_ROW] });
-  assert.deepEqual(Object.keys(found), ['mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'annotationCoverage', 'ratingCoverage']);
+  assert.deepEqual(Object.keys(found), ['mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'supersessionComplete', 'annotationCoverage', 'ratingCoverage']);
   const status = search.status();
   assert.equal(status.degraded, false); // annotation failure is not a semantic failure
   assert.equal(status.lastMode, 'hybrid');
@@ -364,6 +373,124 @@ test('fake store: ranking purity — annotated and rated pages equal baseline pa
   }
   const lexical = await createSearch({ store: fakeStore({ entries: varied() }), semanticSearch: false, usageTracking: false }).search({ query: 'beta gamma' });
   assert.deepEqual(lexical.hits.map(h => [h.id[0], h.score]), [['1', 1], ['3', 0.5], ['2', 0.5]]); // sanity: the fixture ranks distinctly (ties break on createdAt)
+});
+
+// ---- Mixed default pages (2026-12-30 amendment): per-hit identity and post-slice observability ----
+
+// One page holding the same id from both layers, with distinct opinions and aggregates per full
+// identity, plus a distilled record that is never a default candidate.
+const mixedFixture = () => {
+  const E1 = rawRecord(1, 'alpha entry', 'alpha body', '2026-03-03T00:00:00.000Z');
+  const E2 = rawRecord(2, 'alpha two', 'alpha alpha', '2026-03-02T00:00:00.000Z');
+  const K1 = rawRecord(1, 'alpha owner', 'alpha alpha alpha', '2026-03-01T00:00:00.000Z', { kind: 'owner-declared', supersedes: [] }); // the entry's id, in the knowledge namespace
+  const D4 = rawRecord(4, 'alpha distilled', 'alpha alpha alpha', '2026-03-04T00:00:00.000Z', { kind: 'distilled', supersedes: [] });
+  const opinion = warnings => ({ warnings, related: [], relatedTruncated: false, warningDetails: warnings.map(name => ({ ...FAKE_DETAIL, marker: name })), verified: [], verifiedTruncated: false });
+  const opinions = { [`entries ${E1.id}`]: opinion(['outdated']), [`entries ${E2.id}`]: opinion([]), [`knowledge ${K1.id}`]: opinion(['controversial']) };
+  const votes = {
+    [`entries ${E1.id}`]: { count: 2, avg: 3, last: { score: 2, agent: 'lead', ts: '2026-03-05T00:00:00.000Z' } },
+    [`knowledge ${K1.id}`]: { count: 1, avg: 5, last: { score: 5, agent: 'reader', ts: '2026-03-06T00:00:00.000Z' } },
+  };
+  const projectAnnotations = subjects => ({
+    states: subjects.map(s => ({ ...s, ...opinions[`${s.layer} ${s.id}`] })),
+    annotationCoverage: { ...VACUOUS_COVERAGE },
+  });
+  const usageSummary = () => ({
+    items: Object.entries(votes).map(([identity, ratings]) => { const [layer, id] = identity.split(' '); return { layer, id, ratings }; }),
+    coverage: { replayed: 2, truncated: false, filesConsidered: 1 },
+  });
+  return { E1, E2, K1, D4, opinions, votes, projectAnnotations, usageSummary,
+    store: (overrides = {}) => fakeStore({ entries: [E1, E2], knowledge: [K1, D4], projectAnnotations, usageSummary, ...overrides }) };
+};
+const MIXED_PAGE = [['1', 'entries'], ['2', 'entries'], ['1', 'knowledge']]; // both entries, then the owner declaration, by date
+const mixedContext = { agent: 'lead', sessionID: 's' };
+
+test('mixed pages join annotations and ratings before layer-specific hit appends', async () => {
+  const { E1, K1, votes } = mixedFixture();
+  const store = mixedFixture().store();
+  const found = await createSearch({ store, semanticSearch: false, annotations: true }).search({ query: 'alpha' }, mixedContext);
+  // The page: one ranked union. The distilled record is scanned and counted but not a candidate.
+  assert.deepEqual(found.hits.map(h => [h.id[0], h.layer]), MIXED_PAGE);
+  assert.deepEqual([found.totalWithinScan, found.supersessionComplete, found.nextOffset], [3, true, null]);
+  assert.deepEqual(Object.keys(found), ['mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'supersessionComplete', 'annotationCoverage', 'ratingCoverage']);
+  assert.deepEqual([found.scan.inspected, found.scan.byLayer.entries.inspected, found.scan.byLayer.knowledge.inspected], [4, 2, 2]);
+  // Hit shapes: provenance and status on the knowledge hit only; the six overlay fields after the hit;
+  // `rating` last and only where an aggregate was observed.
+  assert.deepEqual(Object.keys(found.hits[0]), [...hitKeys, ...ANNOTATION_FIELDS, 'rating']);
+  assert.deepEqual(Object.keys(found.hits[1]), [...hitKeys, ...ANNOTATION_FIELDS]);
+  assert.deepEqual(Object.keys(found.hits[2]), [...hitKeys, 'kind', 'activeStatus', ...ANNOTATION_FIELDS, 'rating']);
+  assert.deepEqual([found.hits[2].kind, found.hits[2].activeStatus], ['owner-declared', 'active']);
+  // The same id in both layers keeps distinct opinions and distinct aggregates: each hit shows its own identity's.
+  assert.deepEqual(found.hits.map(h => h.warnings), [['outdated'], [], ['controversial']]);
+  assert.deepEqual([found.hits[0].rating, found.hits[2].rating], [votes[`entries ${E1.id}`], votes[`knowledge ${K1.id}`]]);
+  assert.equal('rating' in found.hits[1], false);
+  assert.equal(E1.id, K1.id); // (the fixture's premise: one id, two namespaces)
+  // One batch, then one replay, then every append: subjects are the page in page order, each with its own layer.
+  assert.deepEqual(routed(store.calls), ['scan project entries', 'scan project knowledge', 'projectAnnotations', 'usageSummary', 'appendUsage', 'appendUsage', 'appendUsage']);
+  const batch = store.calls.find(c => c[0] === 'projectAnnotations');
+  assert.deepEqual(batch[1], found.hits.map(({ projectKey, layer, id }) => ({ projectKey, layer, id })));
+  assert.deepEqual(batch[2], { knowledgeLayer: true });
+  assert.deepEqual(store.calls.filter(c => c[0] === 'usageSummary').map(c => c[1]), [PK]); // one replay for the page's one project, both layers
+  assert.deepEqual(store.calls.filter(c => c[0] === 'appendUsage').map(([, key, event, context]) => [key, event, context]),
+    found.hits.map(h => [PK, { t: 'hit', id: h.id, layer: h.layer, q: true }, mixedContext])); // each hit recorded in its own layer, after both joins
+  assert.deepEqual(found.ratingCoverage, { projects: [{ projectKey: PK, status: 'observed', replayed: 2, filesConsidered: 1 }] });
+  // A failed annotation batch or a failed rating replay never reorders, hides or degrades the page:
+  // the coverage says what failed, the other overlay still joins, and the appends still run per layer.
+  const page = found.hits.map(h => [h.id, h.layer, h.score]);
+  const failingBatch = mixedFixture().store({ projectAnnotations() { throw Error('DISK_FULL'); } });
+  const a = await createSearch({ store: failingBatch, semanticSearch: false, annotations: true }).search({ query: 'alpha' }, mixedContext);
+  assert.deepEqual([a.mode, a.degraded], ['text-fallback', false]);
+  assert.deepEqual(a.hits.map(h => [h.id, h.layer, h.score]), page);
+  assert.deepEqual(a.annotationCoverage, ANNOTATION_SNAPSHOT_FAILED);
+  assert.deepEqual(a.hits.map(h => h.warnings), [[], [], []]);
+  assert.deepEqual([a.hits[0].rating, a.hits[2].rating], [votes[`entries ${E1.id}`], votes[`knowledge ${K1.id}`]]); // the rating replay still ran, on its own, after the failed batch
+  assert.deepEqual(a.ratingCoverage, found.ratingCoverage);
+  assert.deepEqual(routed(failingBatch.calls), ['scan project entries', 'scan project knowledge', 'projectAnnotations', 'usageSummary', 'appendUsage', 'appendUsage', 'appendUsage']);
+  const failingReplay = mixedFixture().store({ usageSummary() { throw Error('EIO'); } });
+  const r = await createSearch({ store: failingReplay, semanticSearch: false, annotations: true }).search({ query: 'alpha' }, mixedContext);
+  assert.deepEqual(strip(r), strip(found));
+  assert.deepEqual(r.hits.map(h => h.warnings), [['outdated'], [], ['controversial']]); // the annotation overlay is untouched by the rating failure
+  assert.equal(r.hits.some(h => 'rating' in h), false);
+  assert.deepEqual(r.ratingCoverage, { projects: [UNAVAILABLE_ROW] });
+  assert.deepEqual(routed(failingReplay.calls), ['scan project entries', 'scan project knowledge', 'projectAnnotations', 'usageSummary', 'appendUsage', 'appendUsage', 'appendUsage']);
+  // No hit event without a query, none for an off-page record, none with tracking off; and no
+  // overlay work at all with annotations off. The scan pair is the only store work the last page needs.
+  const metadata = mixedFixture().store();
+  const m = await createSearch({ store: metadata, semanticSearch: false, annotations: true }).search({}, mixedContext);
+  assert.deepEqual(m.hits.map(h => [h.id[0], h.layer]), MIXED_PAGE);
+  assert.deepEqual(routed(metadata.calls), ['scan project entries', 'scan project knowledge', 'projectAnnotations', 'usageSummary']);
+  const sliced = mixedFixture().store();
+  const s = await createSearch({ store: sliced, semanticSearch: false, annotations: true }).search({ query: 'alpha', limit: 1 }, mixedContext);
+  assert.deepEqual(sliced.calls.find(c => c[0] === 'projectAnnotations')[1], [{ projectKey: PK, layer: 'entries', id: E1.id }]); // off-page records are neither projected nor recorded
+  assert.deepEqual(sliced.calls.filter(c => c[0] === 'appendUsage').map(c => [c[2].id, c[2].layer]), [[E1.id, 'entries']]);
+  assert.equal(s.nextOffset, 1);
+  const untracked = mixedFixture().store();
+  const u = await createSearch({ store: untracked, semanticSearch: false, usageTracking: false, annotations: true }).search({ query: 'alpha' }, mixedContext);
+  assert.deepEqual(u.hits.map(h => [h.id[0], h.layer]), MIXED_PAGE);
+  assert.equal(untracked.calls.some(c => c[0] === 'appendUsage'), false);
+  const plain = mixedFixture().store();
+  await createSearch({ store: plain, semanticSearch: false, annotations: false }).search({ query: 'alpha' }, mixedContext);
+  assert.deepEqual(routed(plain.calls), ['scan project entries', 'scan project knowledge', 'appendUsage', 'appendUsage', 'appendUsage']);
+  // Distilled knowledge is reached only by the explicit layer search, where it joins the page with its own provenance.
+  const explicit = mixedFixture().store();
+  const k = await createSearch({ store: explicit, semanticSearch: false, usageTracking: false, annotations: true }).search({ query: 'alpha', layer: 'knowledge' }, mixedContext);
+  assert.deepEqual(k.hits.map(h => [h.id[0], h.layer, h.kind]), [['4', 'knowledge', 'distilled'], ['1', 'knowledge', 'owner-declared']]);
+  assert.deepEqual(routed(explicit.calls), ['scan project knowledge', 'projectAnnotations']); // usage tracking off closes the rating gate: no legacy replay
+});
+
+test('mixed pages: one rating replay per distinct on-page project in first-hit order, and the ninth project is limited', async () => {
+  // Nine projects, each with an entry and a newer owner declaration: one page of 18 hits visits the
+  // projects 9 → 1, so the first eight distinct projects replay and the ninth is reported, not attempted.
+  const key = n => n.toString(16).padStart(64, '0');
+  const at = (project, layer) => ({ id: key(project), projectKey: key(project), title: 'alpha', body: 'alpha body', tags: [], files: [],
+    createdAt: `2026-01-${String(project).padStart(2, '0')}T${layer === 'knowledge' ? '12' : '00'}:00:00.000Z`, ...(layer === 'knowledge' ? { kind: 'owner-declared', supersedes: [] } : {}) });
+  const store = fakeStore({ entries: Array.from({ length: 9 }, (_, i) => at(i + 1, 'entries')), knowledge: Array.from({ length: 9 }, (_, i) => at(i + 1, 'knowledge')) });
+  const found = await createSearch({ store, semanticSearch: false, annotations: true }).search({ query: 'alpha', limit: 20 }); // both gates on: the rating replay is live
+  assert.deepEqual(found.hits.map(h => [h.projectKey[63], h.layer]), [9, 8, 7, 6, 5, 4, 3, 2, 1].flatMap(p => [[String(p), 'knowledge'], [String(p), 'entries']]));
+  assert.equal(found.hits.find(h => h.projectKey === key(1) && h.layer === 'knowledge').activeStatus, 'active');
+  assert.deepEqual(store.calls.filter(c => c[0] === 'usageSummary').map(c => c[1][63]), ['9', '8', '7', '6', '5', '4', '3', '2']); // one replay per distinct project, in first-hit order
+  assert.deepEqual(found.ratingCoverage.projects.map(p => [p.projectKey[63], p.status]), [...[9, 8, 7, 6, 5, 4, 3, 2].map(p => [String(p), 'observed']), ['1', 'project-limit']]);
+  assert.equal(store.calls.find(c => c[0] === 'projectAnnotations')[1].length, 18); // the annotation batch still covers the whole page, both layers
+  assert.deepEqual(routed(store.calls).slice(0, 3), ['scan project entries', 'scan project knowledge', 'projectAnnotations']);
 });
 
 // ---- Integrated: plugin + real store (WP-1 surface). Imported lazily; see the header note. ----
@@ -821,7 +948,7 @@ test('privileged retraction with the default writerAgents: a writer\'s remove cl
     assert.deepEqual([hit.warnings, hit.related, hit.relatedTruncated, hit.warningDetails, hit.verified, hit.verifiedTruncated], [[], [], false, [], [], false]);
     assert.equal('override' in hit, false);
   }
-  assert.deepEqual(Object.keys(found), ['ok', 'mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'annotationCoverage', 'ratingCoverage']);
+  assert.deepEqual(Object.keys(found), ['ok', 'mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'supersessionComplete', 'annotationCoverage', 'ratingCoverage']);
   assert.deepEqual(found.ratingCoverage, coverageOf(key, 'observed', 0, 1)); // read before this search's own hit appends
   const status = await call(plugin, 'journal_status');
   assert.deepEqual([status.annotations, status.annotationEvents, status.annotationCoverage.scope, status.annotationCoverage.complete], [true, 5, 'project', true]); // the override line replays as valid
@@ -1090,7 +1217,7 @@ test('ranking purity with annotations enabled: lexical pages are identical after
         overlaid += a.hits.length;
         assert.equal(a.annotationCoverage.scope, 'store', tag);
         for (const hit of a.hits) {
-          const keys = Object.keys(hit).filter(k => k !== 'activeStatus'); // the pre-existing knowledge status is no overlay field
+          const keys = Object.keys(hit).filter(k => k !== 'activeStatus' && k !== 'kind'); // the pre-existing knowledge status and provenance are no overlay field
           assert.deepEqual(keys.slice(0, hitKeys.length), hitKeys, tag);
           assert.deepEqual(keys.slice(hitKeys.length, hitKeys.length + ANNOTATION_FIELDS.length), ANNOTATION_FIELDS, tag);
           assert.deepEqual(keys.slice(hitKeys.length + ANNOTATION_FIELDS.length), overlay === rated && 'rating' in hit ? ['rating'] : [], tag);
@@ -1154,7 +1281,7 @@ test('ranking purity with annotations enabled: lexical pages are identical after
   const k3Read = await call(annotated, 'journal_read', { id: k3.id, layer: 'knowledge' });
   assert.equal('activeStatus' in k3Read.entry, false);
   assert.deepEqual(k3Read.related, [{ projectKey: key, layer: 'knowledge', id: k4.id, type: 'supersedes', direction: 'incoming' }]);
-  for (const hit of await call(annotated, 'journal_search', { query: 'beta' }).then(r => r.hits)) assert.equal('activeStatus' in hit, false); // never on entries
+  for (const hit of await call(annotated, 'journal_search', { query: 'beta' }).then(r => r.hits)) { assert.equal('activeStatus' in hit, false); assert.equal('kind' in hit, false); } // never on entries: no status, no provenance
   // A refused usage lock for this project: the annotation replay and the rating replay are each unavailable on
   // their own — and the page is still the same page, with the six defaults and no rating.
   const home = projectDir(dataDir, key), originalLock = lockfile.lock;
@@ -1281,7 +1408,7 @@ test('empty page with annotations enabled: vacuous coverage equal to the real st
     const empty = await search.search(args);
     const label = JSON.stringify(args);
     assert.deepEqual(empty.hits, [], label);
-    assert.deepEqual(Object.keys(empty), ['mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'annotationCoverage'], label);
+    assert.deepEqual(Object.keys(empty), ['mode', 'degraded', 'hits', 'totalWithinScan', 'nextOffset', 'scan', 'semantic', 'supersessionComplete', 'annotationCoverage'], label);
     assert.deepEqual(Object.keys(empty.annotationCoverage), COVERAGE_KEYS, label);
     assert.deepEqual(empty.annotationCoverage, VACUOUS_COVERAGE, label);
     assert.equal(projections.mock.callCount(), 0, label); // no projection call
@@ -1315,7 +1442,7 @@ test('empty page with annotations enabled: vacuous coverage equal to the real st
   assert.equal(projections.mock.callCount(), 1); // still only the one nonempty page ever projected
 });
 
-test('layer isolation with annotations enabled: cross-layer relations never leak hits across layers and hide under knowledgeLayer=false', async t => {
+test('layer isolation with annotations enabled: cross-layer relations never leak hits across layers, distilled knowledge stays off the default page, and relations hide under knowledgeLayer=false', async t => {
   const { build, plugin } = await fixture(t, { annotations: true, usageTracking: false });
   const raw = await call(plugin, 'journal_write', { title: 'raw alpha', body: 'raw alpha fact' });
   const k = await call(plugin, 'journal_distill', { title: 'K', body: 'distilled alpha', sources: [raw.id] });
@@ -1323,7 +1450,10 @@ test('layer isolation with annotations enabled: cross-layer relations never leak
   const entries = await call(plugin, 'journal_search', { query: 'alpha' });
   assert.deepEqual(entries.hits.map(h => [h.id, h.layer]), [[raw.id, 'entries']]); // the knowledge neighbor is a relation, never a hit
   assert.equal('activeStatus' in entries.hits[0], false);
-  assert.equal('supersessionComplete' in entries, false);
+  assert.equal('kind' in entries.hits[0], false);
+  assert.equal(entries.supersessionComplete, true); // the default search scanned knowledge (nothing eligible here): completeness is reported even so
+  const { bytes: knowledgeBytes, ...knowledgeCounters } = entries.scan.byLayer.knowledge;
+  assert.deepEqual([knowledgeCounters, Number.isInteger(knowledgeBytes) && knowledgeBytes > 0], [{ inspected: 1, corrupt: 0, truncated: false }, true]); // the distilled record was scanned, counted, and left off the page
   assert.deepEqual(entries.hits[0].related, [{ projectKey: raw.projectKey, layer: 'knowledge', id: k.id, type: 'same-task', direction: 'outgoing' }]);
   const knowledge = await call(plugin, 'journal_search', { query: 'alpha', layer: 'knowledge' });
   assert.deepEqual(knowledge.hits.map(h => [h.id, h.layer]), [[k.id, 'knowledge']]);

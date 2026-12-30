@@ -1151,7 +1151,9 @@ records that were already read or returned, within the coverage above.
 12. Layer semantics: with `knowledgeLayer: false`, nested `layer` args are
     absent (an explicit key is `INVALID_LAYER_OPTION`) and knowledge
     endpoints are hidden from overlays and counts; otherwise `related` may
-    span layers and projects without mixing hit layers.
+    span layers and projects. Annotations never add hits or change ranking,
+    filters or pagination; mixed default search is defined in the
+    2026-12-30 amendment in `docs/design-usage-knowledge.md`.
 13. Default off: the seven-tool registry, the baseline NOTE, and the
     existing read and search shapes are unchanged (no overlay fields), and
     no annotation listing or replay happens. `journal_status` keeps every

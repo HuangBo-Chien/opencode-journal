@@ -10,6 +10,10 @@ const MAX_FILE_BYTES = 128 * 1024;
 const MAX_USAGE_BYTES = 1024 * 1024;
 export const MAX_SOURCES = 32;
 export const MAX_SUPERSEDES = 8;
+// Knowledge provenance vocabulary, frozen: `owner-declared` is a statement the user made (its
+// source entry quotes it verbatim), `distilled` an agent's inference. It is validated metadata,
+// never authority, and is never inferred from tags; omitted or undefined means distilled.
+export const KNOWLEDGE_KINDS = Object.freeze(['distilled', 'owner-declared']);
 // Reference resolution treats exactly these codes as "target unresolvable" (missing shape,
 // corrupt or unreadable record). Anything else — a TypeError, an fs surprise — is a bug and
 // must surface verbatim, never mask as a bad reference.
@@ -65,11 +69,24 @@ export function validateInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('INVALID_INPUT');
   return { ...contentFields(input), artifacts: strings(input.artifacts, 'ARTIFACTS') };
 }
-// Knowledge records share entry content validation but carry no artifacts.
+// Input provenance: omitted or undefined is distilled; anything outside the exact enum — null,
+// a differently cased or padded string, a non-string — is INVALID_KIND, before any I/O.
+function knowledgeKind(value) {
+  if (value === undefined) return 'distilled';
+  if (!KNOWLEDGE_KINDS.includes(value)) throw Error('INVALID_KIND');
+  return value;
+}
+// Knowledge records share entry content validation, carry no artifacts and add provenance.
 function knowledgeContent(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('INVALID_INPUT');
-  return contentFields(input);
+  return { ...contentFields(input), kind: knowledgeKind(input.kind) };
 }
+// The one canonical ordered payload behind the knowledge content digest — title, body, tags,
+// files, kind, sources, supersedes, projectKey, sessionId, agent. The digest of a new record and
+// the collision reconstruction both hash exactly this shape, so provenance participates in a
+// retry exactly like content and references.
+const canonicalKnowledge = ({ title, body, tags, files, kind, sources, supersedes, projectKey, sessionId, agent }) =>
+  ({ title, body, tags, files, kind, sources, supersedes, projectKey, sessionId, agent });
 function validateId(id, name = 'ID') {
   if (typeof id !== 'string' || !ID.test(id)) throw Error(`INVALID_${name}`);
   return id;
@@ -447,15 +464,19 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     if (meta.version !== 1 || meta.id !== id || meta.projectKey !== key || !Number.isFinite(Date.parse(meta.createdAt))) throw Error('CORRUPT_ENTRY');
     try {
       if (layer === 'knowledge') {
-        const { sources, supersedes, ...rest } = meta;
-        knowledgeContent({ ...rest, body });
-        return { ...rest, body, ...storedReferences(meta) };
+        const { sources, supersedes, kind, ...rest } = meta;
+        // Stored provenance is validated exactly like input and always normalized: a record written
+        // before kind existed (absent key) reads as distilled — never rewritten, never inferred from
+        // tags — and any other value outside the enum is a corrupt record like bad content or
+        // references. Unrelated frontmatter spreads through untouched.
+        const content = knowledgeContent({ ...rest, kind, body });
+        return { ...rest, body, kind: content.kind, ...storedReferences(meta) };
       }
       validateInput({ ...meta, body });
     } catch (error) {
       // These fields came from disk, not this tool call. Preserve unexpected I/O or
       // programming errors, but classify invalid stored content as a corrupt record.
-      if (/^INVALID_(TITLE|BODY|TAGS|FILES|ARTIFACTS|INPUT)$/.test(error.message)) throw Error('CORRUPT_ENTRY');
+      if (/^INVALID_(TITLE|BODY|TAGS|FILES|KIND|ARTIFACTS|INPUT)$/.test(error.message)) throw Error('CORRUPT_ENTRY');
       throw error;
     }
     return { ...meta, body };
@@ -514,16 +535,18 @@ export async function createStore({ directory, projectId, dataDir = DEFAULT_DATA
     const sessionId = typeof context.sessionID === 'string' ? context.sessionID : null;
     const agent = typeof context.agent === 'string' ? context.agent : null;
     const payload = { ...content, sources, supersedes, projectKey, sessionId, agent };
-    const contentDigest = hash(JSON.stringify(payload));
+    const contentDigest = hash(JSON.stringify(canonicalKnowledge(payload)));
     const key = input.idempotencyKey === undefined ? randomUUID() : text(input.idempotencyKey, 'IDEMPOTENCY_KEY', 256);
     const id = hash(JSON.stringify([projectKey, sessionId, key]));
     const knowledge = { version: 1, id, createdAt: new Date().toISOString(), ...payload, contentDigest };
     const { created, path } = await publishRecord('knowledge', knowledge);
     if (!created) {
+      // Rebuild the payload from the actual normalized fields of the record read back from disk,
+      // never the stored digest: a retry that changes only kind conflicts exactly like changed
+      // content or references, while a record written before kind existed (absent on disk, read
+      // as distilled) retries as omitted or explicit distilled without a byte changing.
       const existing = await readKnowledge(id);
-      const { title, body: oldBody, tags, files, sources: src, supersedes: sup, projectKey: pk, sessionId: sid, agent: a } = existing;
-      const actual = hash(JSON.stringify({ title, body: oldBody, tags, files, sources: src, supersedes: sup, projectKey: pk, sessionId: sid, agent: a }));
-      if (actual !== contentDigest) throw Error('IDEMPOTENCY_CONFLICT');
+      if (hash(JSON.stringify(canonicalKnowledge(existing))) !== contentDigest) throw Error('IDEMPOTENCY_CONFLICT');
       return { created, knowledge: existing, path };
     }
     return { created, knowledge, path };

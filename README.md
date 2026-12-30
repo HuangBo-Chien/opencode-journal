@@ -35,7 +35,8 @@ register the legacy file entry in the `plugin` array:
 ```
 
 The snippet is ONE entry in the array, not a complete configuration file.
-Quit and restart OpenCode; later option changes (including enabling
+Quit and restart OpenCode after installing or updating the plugin — a journal
+write never reloads it; later option changes (including enabling
 `annotations`) also need a restart. `lead` and `build` can write by default;
 other agents may read subject to their normal tool permissions. The same
 `writerAgents` list decides whose `journal_annotate` removals withdraw
@@ -98,9 +99,14 @@ Slim's `orchestrator_append.md` or oh-my-openagent's `prompt_append`.
   tags and files (metadata match, not a filesystem lookup: all requested tags
   and any requested file must each equal a whole stored string, never a
   substring, compared case-insensitively after Unicode NFKC normalization),
-  after/before (ISO timestamps, inclusive), limit (1–50, default 5), offset,
-  layer (`entries` default or `knowledge`; the layers are never mixed). Without
-  query, list newest entries.
+  after/before (ISO timestamps, inclusive), limit (1–50, default 5), offset
+  (0–4,000; 0–2,000 for a single-layer search or when `knowledgeLayer` is
+  off), and layer. With the knowledge layer on, an omitted layer searches
+  entries **and** `owner-declared` knowledge together in one ranked page —
+  `distilled` records stay opt-in via `layer=knowledge`. Explicit
+  `layer=entries` and `layer=knowledge` are isolated from each other
+  (`knowledge` covers both kinds); `layer: null` is `INVALID_LAYER`. Without
+  query, list newest records.
   Free-text lexical matching ignores letter case: it normalizes the query
   and each record's stored title and body to Unicode NFKC, then lowercases
   both sides. Queries that are identical after these steps return the same
@@ -108,10 +114,17 @@ Slim's `orchestrator_append.md` or oh-my-openagent's `prompt_append`.
   In `hybrid` mode, the semantic model receives the same query with its
   original capitalization, so changing case can affect scores, ranking and
   even which records appear.
-  Results contain short snippets, projectKey, layer and ID; full bodies require
-  read. Knowledge hits carry `activeStatus` (`active`, `superseded` or
-  `unknown`) and the response reports `supersessionComplete`; superseded
-  knowledge is hidden unless `includeSuperseded` (knowledge layer only). With
+  Results contain short snippets, projectKey, layer and ID; pass a hit's
+  `layer` to read or rate it — full bodies require read. Knowledge hits, and
+  only they, carry `kind` (`distilled` or `owner-declared`) and
+  `activeStatus` (`active`, `superseded` or `unknown`); the response reports
+  `supersessionComplete` whenever knowledge was scanned, even on an empty
+  page. Superseded knowledge is hidden unless `includeSuperseded` (explicit
+  `layer=knowledge` only; `INVALID_LAYER_OPTION` elsewhere, including an
+  omitted layer). A default search runs one entries scan and one knowledge
+  scan under the same scope and independent caps: `scan` sums the counters
+  and reports each scan in `scan.byLayer` (`entries`, `knowledge`); only a
+  truncated or corrupt knowledge scan makes statuses `unknown`. With
   `annotations` enabled, each hit also carries `warnings`, `related`,
   `relatedTruncated`, `warningDetails` (who declared each explicit warning
   and when), `verified` (surviving `verified` attestations) and
@@ -122,8 +135,9 @@ Slim's `orchestrator_append.md` or oh-my-openagent's `prompt_append`.
   also carries `rating` and the response carries `ratingCoverage` once.
   These overlays never affect ranking, filtering or pagination.
 - `journal_read`: id, optional projectKey returned by cross-project search,
-  optional layer (default `entries`; `knowledge` reads distilled records,
-  including superseded ones). With `annotations` enabled, a successful read
+  optional layer (default `entries`; `knowledge` reads knowledge records of
+  either kind — `distilled` or `owner-declared` — including superseded ones,
+  and returns `kind`). With `annotations` enabled, a successful read
   adds top-level `warnings`, `related`, `relatedTruncated`,
   `warningDetails`, `verified`, `verifiedTruncated` and
   `annotationCoverage`; with both `annotations` and `usageTracking`
@@ -152,8 +166,14 @@ Slim's `orchestrator_append.md` or oh-my-openagent's `prompt_append`.
   source (and target) with replay coverage. See "Annotations: warnings and
   links".
 - `journal_distill`: title, body, sources (1–32 entry IDs resolving in this
-  project), optional supersedes (≤8 knowledge IDs), tags/files/idempotencyKey;
-  idempotent retries compare references too. `distillerAgents` only.
+  project), optional supersedes (≤8 knowledge IDs), tags/files/idempotencyKey,
+  and optional kind — `distilled` (default) for an inference from history, or
+  `owner-declared` for a user statement recorded with consent, whose sources
+  cite the entry quoting the user verbatim. Kind describes provenance, not
+  authority: it grants no role, source or supersession exemption, and it is
+  never inferred from tags. Idempotent retries compare references and kind
+  too (changing only kind is `IDEMPOTENCY_CONFLICT`); anything outside the
+  enum is `INVALID_KIND`. `distillerAgents` only.
 - `journal_stats`: optional projectKey, top (1–50, default 20). Usage
   aggregation per (projectKey, layer, id): hits, distinct sessions, ratings and
   last-seen, to guide explicit distillation. Bounded replay with reported
@@ -196,6 +216,19 @@ Example write:
   only agents in `distillerAgents` may use `journal_distill`. On
   `JOURNAL_WRITE_ROLE_DENIED` or `JOURNAL_DISTILL_ROLE_DENIED`, pass findings
   to the lead or an agent authorized for that tool instead of retrying.
+- When the knowledge layer is on and the user mentions a rule or know-how in
+  passing, ask “要把這個記下來嗎？” and wait for consent before recording
+  anything; if the user explicitly asks you to remember it in the same turn,
+  that is consent — do not ask again. In the consent turn the authorized
+  lead first writes the user's words verbatim with `journal_write`, tagged
+  `owner-declared` plus `rule` or `know-how`, then distills that one entry
+  with `journal_distill` (`kind: owner-declared`, the same tags, any
+  replaced knowledge IDs in `supersedes`). The entry stays searchable even
+  after the knowledge is superseded or the layer is switched off. Default
+  search then surfaces `owner-declared` knowledge; before relying on it,
+  check its quoted source entry — the label is the agent's claim, which the
+  host cannot verify. For a hard rule you may also offer an `AGENTS.md`
+  edit separately; nothing edits it automatically.
 
 History is **non-authoritative**: re-check source/tests before relying on it.
 Correct an old record by appending a new entry referencing its ID. To flag a
@@ -227,8 +260,13 @@ fingerprints. Back up `entries`, `knowledge` and every `usage*.jsonl` log
 for rebuilding annotation projections and usage stats, and Markdown records
 cannot regenerate lost annotations. Indexes can be rebuilt lazily.
 
-Knowledge records in `knowledge/` share the entry format plus `sources` and
-`supersedes` metadata; `knowledge-index/` holds their vector sidecars in a
+Knowledge records in `knowledge/` share the entry format plus `sources`,
+`supersedes` and `kind` metadata (`owner-declared` — a user statement
+recorded with consent — or `distilled`, an agent inference; provenance, not
+authority). The record version is unchanged: records written before
+2026-12-30 carry no `kind`, read as `distilled` and are never rewritten, and
+a record with any other stored value is `CORRUPT_ENTRY`.
+`knowledge-index/` holds their vector sidecars in a
 separate namespace. `usage.jsonl` is an append-only, best-effort log of hit,
 rating and (with `annotations` enabled) annotation events; it rotates to
 `usage.<n>.jsonl` at 1 MB without overwriting older logs, and summaries replay
@@ -255,8 +293,17 @@ adds with a note: the annotation-aware build before it skips both shapes as
 malformed (incomplete coverage), keeps showing an older declaration instead
 of the newer noted one or misses a warning that was only ever declared with
 a note, and exposes none of the new read/search fields — so restart every
-instance sharing the store on it **before** writing either. No migration is
-needed.
+instance sharing the store on it **before** writing either. It applies a
+fourth time to the build that writes knowledge `kind` and mixes
+`owner-declared` knowledge into default search: an earlier build tolerates
+the key when reading a knowledge record but cannot write `kind`, does not
+notice a changed `kind` on a retry, never shows knowledge in default search,
+and may strip or ignore the `kind` argument — so upgrade and restart every
+instance sharing the store on it **before** relying on `kind`. After any
+plugin update, restart every OpenCode instance that loads it so the new
+NOTE, the `kind` argument and the mixed default search take effect; a
+journal write does not reload the plugin. No migration is needed and no key
+is stripped.
 
 If rotation repeatedly fails or its bounded directory listing is incomplete,
 `usage.jsonl` can grow beyond 1 MB while replay stays byte-bounded. Replay
@@ -283,7 +330,7 @@ dependency on opencode-loop is required.
 | semanticSearch | true | false uses lexical/metadata search without loading a model |
 | writerAgents | `["lead", "build"]` | Agent names (up to 32 nonblank) authorized by the write tool; the same names may also issue `journal_annotate` removals that withdraw everyone's opinion on that exact warning or link; `[]` disables writes and such overrides, not annotations |
 | usageTracking | true | false omits `journal_rate`/`journal_stats`, automatic hit recording and the rating summaries on reads/search hits; on-disk usage files are preserved |
-| knowledgeLayer | true | false omits `journal_distill` and the layer/includeSuperseded arguments; on-disk knowledge is preserved |
+| knowledgeLayer | true | false omits `journal_distill`, the layer/includeSuperseded arguments and the knowledge NOTE guidance; default search stays entries-only; on-disk knowledge is preserved |
 | distillerAgents | `["lead"]` | Agent names authorized by the distill tool; `[]` disables distillation |
 | annotations | false | true registers `journal_annotate` (any agent), adds `warnings`/`related`/`warningDetails`/`verified` overlays to `journal_read`/`journal_search` and annotation fields to `journal_status`; independent of `usageTracking` and `knowledgeLayer`. Existing rating summaries (`rating`, `ratingCoverage`) appear on those reads/hits only when `usageTracking` is also on |
 
@@ -315,12 +362,18 @@ submit secrets. Artifact paths are stored as references and never auto-opened.
   60 seconds before a later request can retry; a failed local snapshot load
   does not trigger an immediate remote retry.
   Writes and startup never wait on embedding initialization.
-- Disk scans are capped at 100 projects, 2,000 directory entries and 8 MiB.
-  `scan.truncated` discloses incomplete retrieval. Pagination is within the
-  bounded scan, not a guarantee of exhaustive archival retrieval. Native
+- Each layer's disk scan is capped at 100 projects, 2,000 directory entries
+  and 8 MiB. With the knowledge layer on, a default search runs two such
+  scans (entries, then knowledge) under the same scope and independent caps,
+  sums the counters into `scan` and reports each scan in `scan.byLayer`;
+  `scan.truncated` discloses incomplete retrieval in either layer, but only
+  a truncated or corrupt knowledge scan downgrades knowledge `activeStatus`
+  to `unknown`. Pagination is within the
+  bounded scans, not a guarantee of exhaustive archival retrieval. Native
   filesystem enumeration chooses the bounded subset; avoid treating results
   as globally newest when truncated. Corrupt entries are counted and skipped.
-- Semantic inference covers at most 64 candidates per query, prioritized by
+- Semantic inference covers at most 64 candidates per query (one shared
+  budget, even when a default search mixes both layers), prioritized by
   lexical match then recency. Remaining candidates can still match lexically;
   `semantic.truncated` discloses this bound. Operations serialize per plugin
   instance. Very large histories may eventually warrant a database index.
@@ -350,31 +403,54 @@ submit secrets. Artifact paths are stored as references and never auto-opened.
 - `journal_distill` requires 1–32 `sources`, each resolving to a valid raw
   entry in the same project; optional `supersedes` (≤8) must resolve to valid
   knowledge records. References are set-like (normalized before comparison) and
-  included in the idempotency digest. Superseded records stay immutable and
-  directly readable for audit.
+  included in the idempotency digest, together with the optional `kind`
+  (`distilled`, the default, or `owner-declared` for a user statement
+  recorded with consent — its source is the entry quoting the user
+  verbatim). `kind` is provenance, not authority: it is never inferred from
+  tags and grants no role or exemption. Superseded records stay immutable
+  and directly readable for audit.
 - Supersession is derived at query time from the bounded knowledge scan; there
-  is no persistent index. Superseded knowledge is filtered out by default;
-  `includeSuperseded` (valid for `layer=knowledge` only, otherwise
-  `INVALID_LAYER_OPTION`) returns it, marked accordingly. Chains and
-  concurrent forks both keep predecessors superseded. When the scan truncates
-  or skips corrupt records, hits are still returned, but every knowledge hit
-  carries `activeStatus: "unknown"` and `supersessionComplete: false`;
+  is no persistent index, and with the knowledge layer on a default search
+  derives it from every scanned knowledge record of both kinds before
+  anything is filtered or paged. Superseded knowledge is filtered out by
+  default; `includeSuperseded` (valid with explicit `layer=knowledge` only,
+  otherwise `INVALID_LAYER_OPTION` — an omitted layer included) returns it,
+  marked accordingly. Chains and
+  concurrent forks both keep predecessors superseded. When the knowledge scan
+  truncates or skips corrupt records, hits are still returned, but every
+  knowledge hit carries `activeStatus: "unknown"` and `supersessionComplete: false`;
   observed replacements are still filtered before pagination.
+- Default search (no `layer`) mixes entries with `owner-declared` knowledge in
+  one ranked page, so a rule the user stated is found without prior hits,
+  ratings or repetition; `distilled` knowledge stays opt-in via
+  `layer=knowledge`. Only knowledge hits carry `kind` and `activeStatus`.
+  A distilled replacement can retire an owner-declared record without appearing in default search. To check a rule, run `journal_search layer=knowledge` to search both kinds, inspect `activeStatus` and `supersessionComplete`, and verify the source entries. An `unknown` result does not confirm the rule is active.
+  Entries are never hidden or filtered by knowledge supersession, and the
+  verbatim-quote entry of an `owner-declared` record stays searchable even
+  after that record is superseded or the layer is switched off.
 - Automatic hit-recording failures never fail a search; they are counted in
   memory and reported by `journal_status`. New safe error codes:
   `INVALID_SOURCES`, `INVALID_SUPERSEDES`, `INVALID_LAYER_OPTION`,
-  `JOURNAL_DISTILL_ROLE_DENIED`.
+  `JOURNAL_DISTILL_ROLE_DENIED`, and — for a `kind` outside
+  `distilled`/`owner-declared` — `INVALID_KIND`; a `layer` of `null` is
+  `INVALID_LAYER`.
 - `usageTracking` adds one sentence to the constant system NOTE: rate entries
   that informed work via `journal_rate` (ratings never affect ranking).
-  `knowledgeLayer` adds two sentences. The first says knowledge is derived
-  and lossy: verify it against its sources for critical decisions. The second
-  limits `journal_distill` to agents in `distillerAgents` and directs agents
-  who receive `JOURNAL_DISTILL_ROLE_DENIED` to pass findings to the lead or
-  an authorized distiller instead of retrying.
+  `knowledgeLayer` adds seven sentences, joined with single spaces in this
+  order (the knowledge block sits after the rating sentence and before the
+  annotation sentence, and is omitted entirely when the layer is off):
+  "Distilled knowledge (kind=distilled) is derived and lossy — verify critical decisions against its sources. An owner-declared record (kind=owner-declared) identifies the user’s own statement — check the quoted source entry, not just the label. Before recording a rule or know-how the user mentions in passing, ask “要把這個記下來嗎？” and wait for consent. If the user explicitly asks you to remember this in the same turn, do not ask again. In the consent turn, the authorized lead must first use journal_write to quote the user verbatim, tagging the entry owner-declared plus rule or know-how. Then use journal_distill with kind=owner-declared, the same tags, only that entry ID in sources, and any knowledge IDs it replaces in supersedes. Only agents in distillerAgents may use journal_distill; on JOURNAL_DISTILL_ROLE_DENIED, pass findings to the lead or an authorized distiller instead of retrying."
+  The consent workflow is agent guidance: the host cannot verify that a
+  user consented. The literal `layer=knowledge` hint is carried by the
+  `journal_search` description, not the NOTE.
   With `annotations` enabled the NOTE gains exactly one more,
   quoted under "Annotations: warnings and links". Distillation is never
-  automatic; promoting entries to knowledge is always an explicit
-  `journal_distill` call.
+  automatic; promoting entries to knowledge — owner-declared included — is
+  always an explicit `journal_distill` call. Design rationale and the dated
+  2026-12-30 amendment (owner-approved the same day, including its three
+  held items: the same-turn "remember this" exception, the 4,000 mixed-search
+  offset schema and `layer: null` → `INVALID_LAYER`):
+  `docs/design-usage-knowledge.md`.
 
 ## Annotations: warnings and links
 
@@ -581,7 +657,9 @@ fields exist. `journal_status` adds `annotations`, `annotationEvents` and
 
 A search response places the same six fields on each hit, `rating` right
 after them, and the two coverage objects once at the response level (most
-fields abbreviated):
+fields abbreviated; this is a single-layer scan — a default search with the
+knowledge layer on also carries `scan.byLayer`, `supersessionComplete`, and
+`kind`/`activeStatus` on its knowledge hits):
 
 ```json
 {

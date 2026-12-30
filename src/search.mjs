@@ -140,6 +140,21 @@ function deriveSupersession(scan) {
   for (const record of scan.entries) for (const id of record.supersedes ?? []) supersededKeys.add(`${record.projectKey} ${id}`);
   return { supersededKeys, complete: !scan.truncated && scan.corrupt === 0 };
 }
+// A scan's coverage without its records: what a single-layer search reports, unchanged.
+const scanCoverage = ({ entries, ...coverage }) => coverage;
+// The mixed default search reports both of its bounded scans: counters summed, truncation ORed,
+// and each layer's own counters under `byLayer`, so a reader can tell WHICH layer is uncertain —
+// a truncated entries scan says nothing about knowledge and vice versa. Nothing here is derived
+// from the records; it is the store's own accounting for each scan, passed through.
+function mergedCoverage(scans) {
+  const [, entries] = scans[0], [, knowledge] = scans[1];
+  const sum = key => (entries[key] ?? 0) + (knowledge[key] ?? 0);
+  return {
+    inspected: sum('inspected'), bytes: sum('bytes'), corrupt: sum('corrupt'),
+    truncated: !!(entries.truncated || knowledge.truncated),
+    byLayer: { entries: scanCoverage(entries), knowledge: scanCoverage(knowledge) },
+  };
+}
 // `ratings` is the resolved two-flag gate, never an option of its own: it requires BOTH switches
 // to be literally true. The plugin evaluates that once — identically for the read path — and hands
 // the definite boolean down exactly like knowledgeLayer. A direct caller that omits it gets the
@@ -160,40 +175,74 @@ export function createSearch(options) {
   }
   async function search(args = {}, context) {
     const limit = args.limit ?? 5, offset = args.offset ?? 0;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 50 || !Number.isInteger(offset) || offset < 0 || offset > 2000) throw Error('INVALID_PAGINATION');
-    const layer = args.layer ?? 'entries';
+    // Three layer modes. An omitted or undefined layer is the DEFAULT search: with the knowledge
+    // layer enabled it mixes entries with eligible owner declarations (both layers are scanned,
+    // entries first); disabled, it is an entries search. Any other value — null included — is an
+    // explicit layer and must be exactly one of the two names, so malformed input can never
+    // silently broaden a search to both layers. Only the default search pages past 2,000: its
+    // union is bounded by one entries scan plus one knowledge scan (2,000 records each), so every
+    // nextOffset it emits is itself an offset a caller may request.
+    const explicit = args.layer !== undefined;
+    const layer = explicit ? args.layer : 'entries';
+    const mixed = !explicit && knowledgeLayer === true;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50 || !Number.isInteger(offset) || offset < 0 || offset > (mixed ? 4000 : 2000)) throw Error('INVALID_PAGINATION');
     if (layer !== 'entries' && layer !== 'knowledge') throw Error('INVALID_LAYER');
+    // includeSuperseded stays a knowledge-only option: the default search never resurfaces a
+    // retired declaration by accident, so even an explicit false is refused outside layer=knowledge.
     if (args.includeSuperseded !== undefined && (layer !== 'knowledge' || typeof args.includeSuperseded !== 'boolean')) throw Error('INVALID_LAYER_OPTION');
     const includeSuperseded = layer === 'knowledge' && args.includeSuperseded === true;
     const query = args.query === undefined ? undefined : text(args.query, 'QUERY', 2000);
     const tags = list(args.tags).map(fold), files = list(args.files).map(fold), after = date(args.after), before = date(args.before);
     if (after !== undefined && before !== undefined && after > before) throw Error('INVALID_DATE_RANGE');
-    // The two layers are never mixed in one result set: layer routes the scan target itself.
-    const scan = await store.scan({ scope: args.scope ?? 'project', layer });
-    const supersession = layer === 'knowledge' ? deriveSupersession(scan) : null;
-    let entries = scan.entries.filter(e => matchesMetadata(e, tags, files)
+    // Layer routes the scan target itself. The default search runs one bounded scan per layer
+    // under the same scope — entries, then knowledge, sequentially, each under the store's own
+    // independent caps — and a scan that throws propagates rather than posing as an empty layer.
+    // Every candidate carries the layer of the scan that produced it (never record metadata);
+    // that origin routes its sidecar namespace, projection and hit event.
+    const scope = args.scope ?? 'project';
+    const scans = [];
+    for (const target of mixed ? ['entries', 'knowledge'] : [layer]) scans.push([target, await store.scan({ scope, layer: target })]);
+    const knowledgeScan = mixed ? scans[1][1] : layer === 'knowledge' ? scans[0][1] : null;
+    const supersession = knowledgeScan ? deriveSupersession(knowledgeScan) : null;
+    let candidates = [];
+    for (const [origin, scan] of scans) for (const entry of scan.entries) {
+      // Knowledge joins the default search only as an owner declaration; distilled records stay
+      // behind layer=knowledge. Derivation above ran over EVERY scanned knowledge record, so this
+      // kind filter can never rescue a declaration that a distilled replacement has retired.
+      if (mixed && origin === 'knowledge' && entry.kind !== 'owner-declared') continue;
+      candidates.push({ entry, layer: origin });
+    }
+    candidates = candidates.filter(({ entry: e }) => matchesMetadata(e, tags, files)
       && (after === undefined || Date.parse(e.createdAt) >= after)
       && (before === undefined || Date.parse(e.createdAt) <= before));
-    // Supersession is a filter, never a ranking input. Records known superseded from
+    // Supersession is a filter, never a ranking input, and it only ever retires knowledge:
+    // a raw entry is never hidden by a knowledge edge, even when it shares the edge target's
+    // (projectKey, id) — entry and knowledge ids collide. Records known superseded from
     // observed replacement edges drop out before ranking and pagination — even when
     // derivation is incomplete, an observed edge still excludes its predecessor.
-    if (supersession && !includeSuperseded) entries = entries.filter(e => !supersession.supersededKeys.has(`${e.projectKey} ${e.id}`));
+    if (supersession && !includeSuperseded) candidates = candidates.filter(({ entry: e, layer: origin }) => origin !== 'knowledge' || !supersession.supersededKeys.has(`${e.projectKey} ${e.id}`));
     let mode = query === undefined ? 'metadata' : 'text-fallback';
-    const semanticCandidates = Math.min(entries.length, 64);
-    let ranked = entries.map(entry => ({ entry, score: query === undefined ? 0 : lexical(entry, query) }));
+    // One candidate budget for the whole union, whatever layers it came from. Each candidate keeps
+    // its scan ordinal (entries scan first, then knowledge, each in store order): it is ONLY the
+    // last tie-breaker for exact score/date/id ties, where it restores scan-input order — the
+    // hybrid results below are assembled outside-budget-first, which must not decide a tie.
+    const semanticCandidates = Math.min(candidates.length, 64);
+    let ranked = candidates.map(({ entry, layer: origin }, ordinal) => ({ entry, layer: origin, ordinal, score: query === undefined ? 0 : lexical(entry, query) }));
     degraded = false;
-    if (query !== undefined && semanticSearch && entries.length) {
+    if (query !== undefined && semanticSearch && candidates.length) {
       try {
         ranked = await exclusive(async () => {
           const space = text(provider.space, 'EMBEDDING_SPACE', 1024);
           const q = vector(await provider.embed(query));
-          // Bound first-search inference work independently of disk scan size.
+          // Bound first-search inference work independently of disk scan size. Candidates beyond
+          // the budget keep a damped lexical score and are placed in `results` first; the ordinal,
+          // not this assembly order, decides exact ties in the final sort.
           const ordered = [...ranked].sort((a, b) => b.score - a.score || b.entry.createdAt.localeCompare(a.entry.createdAt));
           const results = ordered.slice(64).map(r => ({ ...r, score: r.score * 0.2 }));
-          for (const { entry } of ordered.slice(0, 64)) {
+          for (const { entry, layer: origin, ordinal } of ordered.slice(0, 64)) {
             const source = `${entry.title}\n${entry.body}`, digest = hash(source);
-            // Sidecars resolve in the layer's own namespace: entry and knowledge ids collide.
-            const cached = await store.readIndex(entry.projectKey, entry.id, layer);
+            // Sidecars resolve in the candidate's own layer namespace: entry and knowledge ids collide.
+            const cached = await store.readIndex(entry.projectKey, entry.id, origin);
             let v;
             if (cached?.space === space && cached.digest === digest) {
               try { v = vector(cached.vector); if (v.length !== q.length) v = undefined; } catch { /* rebuild */ }
@@ -201,9 +250,9 @@ export function createSearch(options) {
             if (!v) {
               v = vector(await provider.embed(source));
               if (v.length !== q.length) throw Error('VECTOR_DIMENSION_MISMATCH');
-              await store.writeIndex(entry.projectKey, entry.id, { space, digest, vector: v }, layer);
+              await store.writeIndex(entry.projectKey, entry.id, { space, digest, vector: v }, origin);
             }
-            results.push({ entry, score: similarity(q, v) + 0.2 * lexical(entry, query) });
+            results.push({ entry, layer: origin, ordinal, score: similarity(q, v) + 0.2 * lexical(entry, query) });
           }
           return results;
         });
@@ -211,15 +260,21 @@ export function createSearch(options) {
       } catch { degraded = true; } // ranked retains lexical results, never partial semantic output
     }
     ranked = ranked.filter(r => query === undefined || r.score > 0);
-    ranked.sort((a, b) => b.score - a.score || b.entry.createdAt.localeCompare(a.entry.createdAt) || a.entry.id.localeCompare(b.entry.id));
+    // score desc, createdAt desc, id asc, then the scan ordinal: exact ties keep scan-input order in
+    // every mode, including hybrid ties that straddle the semantic budget. The ordinal is never a
+    // ranking input — it cannot move any record whose score, date or id differs.
+    ranked.sort((a, b) => b.score - a.score || b.entry.createdAt.localeCompare(a.entry.createdAt) || a.entry.id.localeCompare(b.entry.id) || a.ordinal - b.ordinal);
     // Incomplete derivation downgrades every knowledge hit to unknown: candidates may be
-    // returned, but nothing is claimed confirmed active (decision 9).
+    // returned, but nothing is claimed confirmed active (decision 9). Only the knowledge scan
+    // decides completeness — an incomplete entries scan says nothing about knowledge.
     const statusOf = e => !supersession.complete ? 'unknown' : supersession.supersededKeys.has(`${e.projectKey} ${e.id}`) ? 'superseded' : 'active';
-    const hits = ranked.slice(offset, offset + limit).map(({ entry: e, score }) => ({
-      id: e.id, projectKey: e.projectKey, layer, title: e.title, createdAt: e.createdAt,
+    const hits = ranked.slice(offset, offset + limit).map(({ entry: e, layer: origin, score }) => ({
+      id: e.id, projectKey: e.projectKey, layer: origin, title: e.title, createdAt: e.createdAt,
       tags: e.tags, files: e.files, score: Number(score.toFixed(6)),
       snippet: e.body.replace(/\s+/g, ' ').slice(0, 240),
-      ...(supersession ? { activeStatus: statusOf(e) } : {}),
+      // Provenance and replacement state exist in the knowledge namespace only. A record whose
+      // stored kind is absent is distilled, exactly as the store's normalized reader reports it.
+      ...(origin === 'knowledge' ? { kind: e.kind ?? 'distilled', activeStatus: statusOf(e) } : {}),
     }));
     // Annotation overlay (opt-in) joins strictly AFTER slicing: the page, its order, scores,
     // totals and pagination are final, and only what is displayed alongside each hit changes.
@@ -260,15 +315,17 @@ export function createSearch(options) {
       // status() while never failing a search. Runs outside exclusive(): usage appends are
       // cheap, local and concurrency-safe, so they must never wait behind embedding work.
       const ctx = context ?? {};
+      // Each hit records in ITS OWN layer of ITS OWN project: the same id may be on the page
+      // from both namespaces, and each occurrence is its own (projectKey, layer, id) identity.
       for (const hit of hits) {
-        try { await store.appendUsage(hit.projectKey, { t: 'hit', id: hit.id, layer, q: true }, ctx); }
+        try { await store.appendUsage(hit.projectKey, { t: 'hit', id: hit.id, layer: hit.layer, q: true }, ctx); }
         catch { hitRecordingFailures++; }
       }
     }
     lastMode = mode;
-    const { entries: ignored, ...scanInfo } = scan;
-    return { mode, degraded, hits, totalWithinScan: ranked.length, nextOffset: offset + hits.length < ranked.length ? offset + hits.length : null, scan: scanInfo,
-      semantic: { considered: mode === 'hybrid' ? semanticCandidates : 0, truncated: mode === 'hybrid' && entries.length > 64 },
+    return { mode, degraded, hits, totalWithinScan: ranked.length, nextOffset: offset + hits.length < ranked.length ? offset + hits.length : null,
+      scan: scans.length === 1 ? scanCoverage(scans[0][1]) : mergedCoverage(scans),
+      semantic: { considered: mode === 'hybrid' ? semanticCandidates : 0, truncated: mode === 'hybrid' && candidates.length > 64 },
       ...(supersession ? { supersessionComplete: supersession.complete } : {}),
       ...(annotationCoverage !== undefined ? { annotationCoverage } : {}),
       ...(ratingCoverage !== undefined ? { ratingCoverage } : {}) };

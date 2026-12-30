@@ -26,7 +26,7 @@
 - `npm test` runs Node's built-in test runner. Focus a file with
   `node --test test/plugin.test.mjs`, or a test with
   `node --test --test-name-pattern="worker write rejected" test/plugin.test.mjs`.
-  `node --test test/plugin-v2.test.mjs` runs both V2 adapter tests.
+  `node --test test/plugin-v2.test.mjs` runs the V2 adapter tests.
   Tests use temporary stores and fake/disabled embeddings; keep them independent
   of real journals and model downloads.
 - `npm run check` syntax-checks all five source files: `src/index.mjs`,
@@ -67,6 +67,60 @@
   separate entry/knowledge namespaces, explicit truncation/coverage reporting,
   and ranking independent of usage statistics. See
   `docs/design-usage-knowledge.md` for policy rationale.
+- Knowledge `kind` (2026-12-30 amendment, dated section in
+  `docs/design-usage-knowledge.md`): `owner-declared` | `distilled` is
+  validated, descriptive provenance — like tags, never authority. It grants
+  no role, permission, source-validation or supersession exemption, is never
+  inferred from tags and is not an instruction. `journal_distill` accepts it
+  as an optional enum (default `distilled`) and stays `distillerAgents`-only;
+  `kind` is in the digest and retry comparison, so changing only `kind` under
+  one idempotency key is `IDEMPOTENCY_CONFLICT`. Invalid input is
+  `INVALID_KIND`; an invalid stored value is `CORRUPT_ENTRY`; a missing
+  stored key reads as `distilled` and is never rewritten. Record `version`
+  stays 1 — never bump it (old readers would reject records), never strip or
+  migrate keys, never edit old records. Mixed versions: an older plugin
+  tolerates the key on an explicit knowledge read but cannot write, detect or
+  mix it, and an old host may strip or ignore the argument — upgrade and
+  restart every OpenCode instance sharing a journal before relying on `kind`.
+- Mixed default search (same amendment): with `knowledgeLayer` on, an omitted
+  `layer` scans entries then knowledge once each under the identical scope
+  and independent caps and returns one ranked page of all entries plus only
+  `owner-declared` knowledge not observed as superseded; explicit
+  `layer=entries` and `layer=knowledge` stay isolated (`knowledge` covers both
+  kinds and is the only way to surface `distilled`), `layer: null` is
+  `INVALID_LAYER`, and `includeSuperseded` is legal only with explicit
+  `layer=knowledge` (even `false` elsewhere is `INVALID_LAYER_OPTION`). Rank
+  once: existing filters, one hybrid queue with one global 64-candidate
+  budget, no kind/layer weighting, quotas or id deduplication; candidates
+  carry their scan-origin layer, which also selects the sidecar namespace.
+  Supersession derives from all scanned knowledge of both kinds before kind,
+  filters or pagination, so a `distilled` replacement retires an owner
+  declaration without appearing in default search. Only knowledge hits carry
+  `kind` and `activeStatus`; `supersessionComplete` is top-level whenever
+  knowledge was scanned (even on an empty page) and absent for entries-only;
+  `scan` sums both scans and `scan.byLayer` reports each; only a truncated or
+  corrupt knowledge scan yields `unknown` — an entries-only truncation never
+  does, and `unknown` is never presented as active. Offset maximum 4,000 for
+  mixed scans (2,000 at runtime for single-layer and in the disabled schema).
+  Overlays join before layer-specific hit appends and never touch ranking.
+  Raw entries are never hidden, mutated or deduplicated by tags or by
+  knowledge supersession, including the verbatim-quote entry.
+- The NOTE stays constant per configuration and V1/V2 share its bytes: the
+  knowledge block is the seven pinned sentences (distilled is lossy;
+  owner-declared identifies the user's statement — check the quoted source;
+  ask “要把這個記下來嗎？” before recording a passing rule or know-how, with no
+  re-ask on an explicit same-turn "remember this"; the consent-turn
+  `journal_write` verbatim quote tagged `owner-declared` plus
+  `rule`/`know-how`, then `journal_distill` with `kind=owner-declared`, that
+  one source and any `supersedes`; the unchanged `distillerAgents` sentence),
+  joined after the rating sentence and before the annotation sentence, with
+  no journal text, role or session interpolation, and omitted entirely with
+  `knowledgeLayer=false` (no owner guidance, `kind`, `layer` or
+  `includeSuperseded` schema in a disabled path). The consent workflow is
+  agent guidance, not host-verifiable consent or a reference-count rule; the
+  label is an agent claim. No new tool, option, injection or automatic
+  `AGENTS.md` edit; the separate `journal_annotate` `kind` vocabulary
+  (`marker` | `link`) is unrelated and unchanged.
 - Record publication uses temporary files plus hard links for atomic
   no-overwrite writes: test/store filesystems must support hard links. Vector
   sidecars are disposable; records are not. Usage append, rotation, and replay
